@@ -13,7 +13,7 @@ TEST(test_cpu, hello_world)
 
 TEST(test_cpu, new_cpu)
 {
-    auto cpu = gb_cpu_new(NULL);
+    auto cpu = gb_cpu_new(NULL, NULL);
 }
 
 TEST(test_cpu, test_masking)
@@ -75,4 +75,36 @@ TEST(test_cpu, test_bit_utils)
     x = 0b1;
 
     ASSERT_TRUE(gb_cpu_bit_isset(gb_cpu_bit_set_cond(x, 0, false), 0));
+}
+
+TEST(test_cpu, test_daa)
+{
+    auto tests = std::vector<std::tuple<uint8_t, uint8_t, bool, bool, bool, bool>>{
+        /* in, want, sub, half, carry, want_carry */
+        {0x9A, 0x00, false, false, false, true},
+        {0x00, 0x60, false, false, true, true},
+        {0x7A, 0x1A, true, false, true, true},
+
+        /*
+         *  DAA; sp: 0xDFFD; a: 0x00 f: 0x50 b: 0x12 c: 0x00 d: 0x00 e: 0x50 l: 0x40 af: 0x0050 bc: 0x1200 de: 0x0050 hl: 0xFF40 z: 0 n: 1 h: 0 c: 1
+         */
+        {0x00, 0xA0, true, false, true, true},
+
+
+        {0x60, 0x00, true, false, true, true},
+
+        {0x61, 0x01, true, false, true, true},
+    };
+
+    auto i = 0;
+    for(const auto& test : tests) {
+        auto [in, want, sub, half, carry, want_carry] = test;
+
+        auto set_carry = false;
+        auto result = gb_cpu_daa(in, sub, half, carry, &set_carry);
+
+        ASSERT_EQ(result, want) << "result for test " << i << " is incorrect";
+        ASSERT_EQ(set_carry, want_carry) << "carry for test " << i << " is incorrect";
+        ++i;
+    }
 }

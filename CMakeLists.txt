@@ -10,5 +10,3 @@ enable_testing()
 
 add_subdirectory(src)
 add_subdirectory(test)
-
-add_executable(gameboy main.c)

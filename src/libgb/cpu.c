@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "memory.h"
+#include "ppu.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -48,7 +49,7 @@ static const gb_cpu_flag_t GB_CPU_FLAG_ZF = 7u;
  * DAA cannot be used for 16bit operations (which have 4 digits),
  * or for INC/DEC operations (which do not affect C-flag).
  */
-static const gb_cpu_flag_t GB_CPU_FLAG_N __attribute__((unused)) = 6u; /* add/sub    */
+static const gb_cpu_flag_t GB_CPU_FLAG_N = 6u; /* add/sub    */
 
 /*
  * Carry flags
@@ -112,8 +113,17 @@ typedef struct gb_cpu_t
     const gb_cpu_instruction_t instruction_set[256];    /* expected to have 256 entries */
     const gb_cpu_instruction_t cb_instruction_set[256]; /* expected to have 256 entries */
     gb_memory_t *memory;                                /* external memory */
+    gb_ppu_t *ppu;                                   /* pixel processing unit */
     const char *err;                                    /* any error state */
 } gb_cpu_t;
+
+/*
+ * aborting routines
+ */
+static void gb_cpu_abort(gb_cpu_t *cpu, const char *msg)
+{
+    cpu->err = msg;
+}
 
 /*
  * bit helpers
@@ -156,12 +166,13 @@ uint8_t gb_cpu_bit_clr(uint8_t x, uint8_t n)
  */
 static void gb_cpu_flag_set(gb_cpu_t *cpu, gb_cpu_flag_t flag)
 {
-    cpu->registers.AF.low = gb_cpu_bit_set(cpu->registers.AF.low, flag);
+    cpu->registers.AF.low = gb_cpu_bit_set(cpu->registers.AF.low, flag) & 0xF0u;
 }
 
 static void gb_cpu_flag_clr(gb_cpu_t *cpu, gb_cpu_flag_t flag)
 {
     cpu->registers.AF.low &= ~(1u << flag);
+    cpu->registers.AF.low &= 0xF0u;
 }
 
 static void gb_cpu_flag_set_cond(gb_cpu_t *cpu, gb_cpu_flag_t flag, bool cond)
@@ -183,10 +194,30 @@ static void gb_cpu_flag_flip(gb_cpu_t *cpu, gb_cpu_flag_t flag)
  * Memory helpers
  */
 static uint8_t gb_cpu_get_addr(gb_cpu_t *cpu, uint16_t addr)
-{ return cpu->memory->address_space[addr]; }
+{
+    return cpu->memory->address_space[addr];
+}
 
 static void gb_cpu_set_addr(gb_cpu_t *cpu, uint16_t addr, uint8_t value)
-{ cpu->memory->address_space[addr] = value; }
+{
+    if (addr == 0xFF02)
+    {
+        char msg[2] = {cpu->memory->address_space[0xFF01], 0};
+        fprintf(stderr, "serial write: %s\n", msg);
+    }
+
+    /* todo: move to an MMU */
+    uint8_t *absaddr = &(cpu->memory->address_space[addr]);
+    uint8_t *romstart = &(cpu->memory->cartridge_header[0]);
+    uint8_t *romend = &(cpu->memory->character_ram[0]);
+    if (absaddr >= romstart && absaddr < romend)
+    {
+        gb_cpu_abort(cpu, "invalid write");
+        return;
+    }
+
+    cpu->memory->address_space[addr] = value;
+}
 
 /*
  * Register helpers
@@ -197,7 +228,12 @@ static uint16_t gb_cpu_get_reg_af(gb_cpu_t *cpu)             { return cpu->regis
 static uint16_t gb_cpu_get_reg_bc(gb_cpu_t *cpu)             { return cpu->registers.BC.value; }
 static uint16_t gb_cpu_get_reg_de(gb_cpu_t *cpu)             { return cpu->registers.DE.value; }
 static uint16_t gb_cpu_get_reg_hl(gb_cpu_t *cpu)             { return cpu->registers.HL.value; }
-static void gb_cpu_set_reg_af(gb_cpu_t *cpu, uint16_t value) { cpu->registers.AF.value = value; }
+
+static void gb_cpu_set_reg_af(gb_cpu_t *cpu, uint16_t value) {
+    cpu->registers.AF.value = value;
+    cpu->registers.AF.low &= 0xF0u; /* make sure nothing silly gets into those lower bits */
+}
+
 static void gb_cpu_set_reg_bc(gb_cpu_t *cpu, uint16_t value) { cpu->registers.BC.value = value; }
 static void gb_cpu_set_reg_de(gb_cpu_t *cpu, uint16_t value) { cpu->registers.DE.value = value; }
 static void gb_cpu_set_reg_hl(gb_cpu_t *cpu, uint16_t value) { cpu->registers.HL.value = value; }
@@ -208,7 +244,9 @@ static uint8_t gb_cpu_get_reg_d(gb_cpu_t *cpu)               { return cpu->regis
 static uint8_t gb_cpu_get_reg_e(gb_cpu_t *cpu)               { return cpu->registers.DE.low;  }
 static uint8_t gb_cpu_get_reg_h(gb_cpu_t *cpu)               { return cpu->registers.HL.high; }
 static uint8_t gb_cpu_get_reg_l(gb_cpu_t *cpu)               { return cpu->registers.HL.low;  }
-static void gb_cpu_set_reg_a(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.AF.high = value; }
+static void gb_cpu_set_reg_a(gb_cpu_t *cpu, uint8_t value)   {
+    cpu->registers.AF.high = value;
+}
 static void gb_cpu_set_reg_b(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.BC.high = value; }
 static void gb_cpu_set_reg_c(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.BC.low  = value; }
 static void gb_cpu_set_reg_d(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.DE.high = value; }
@@ -232,6 +270,16 @@ static uint16_t gb_cpu_get_pc(gb_cpu_t *cpu)
 static void gb_cpu_set_pc(gb_cpu_t *cpu, uint16_t pc)
 {
     cpu->registers.PC.value = pc;
+}
+
+static uint16_t gb_cpu_get_sp(gb_cpu_t *cpu)
+{
+    return cpu->registers.SP.value;
+}
+
+static void gb_cpu_set_sp(gb_cpu_t *cpu, uint16_t addr)
+{
+    cpu->registers.SP.value = addr;
 }
 
 /* stack operations */
@@ -305,11 +353,6 @@ static uint8_t gb_cpu_args_peek(gb_cpu_t *cpu, uint8_t skip)
     return gb_cpu_get_addr(cpu, gb_cpu_get_pc(cpu) + skip);
 }
 
-static void gb_cpu_abort(gb_cpu_t *cpu, const char *msg)
-{
-    cpu->err = msg;
-}
-
 static bool gb_cpu_aborted(gb_cpu_t *cpu)
 {
     return cpu->err != NULL;
@@ -330,28 +373,20 @@ static void gb_cpu_abort_not_implemented(gb_cpu_t *cpu, gb_cpu_op_t op)
 
 /*
  * add a 16bit value to dst, setting appropriate carry flags on cpu
+ * note: 16 bit adds do not modify the ZF flag
  */
 static uint16_t gb_cpu_op_add16(gb_cpu_t *cpu, uint16_t rand, uint16_t inc)
 {
     uint32_t result = rand + inc;
 
     /* check for overflow */
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, result > 0xFFFFu);
 
-    if (result > 0xFFFFu)
     {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_CY);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
+        uint8_t op = rand >> 8u, arg = inc >> 8u;
+        gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_H, (((op & 0xFu) + (arg & 0xFu)) & 0x10u) == 0x10);
     }
-
-    if ((result & 0xFFFFu) == 0)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_ZF);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
-    }
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
 
     return result & 0xFFFFu;
 }
@@ -361,67 +396,49 @@ static uint8_t gb_cpu_op_add8(gb_cpu_t *cpu, uint8_t rand, uint8_t inc)
     uint16_t result = rand + inc;
 
     /* determine flags to set */
-    if (result > 0xFFu)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_CY);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
-    }
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, (result & 0xFFu) == 0x00);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, result > 0xFFu);
 
-    if ((result & 0xFFu) == 0x00)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_ZF);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
-    }
-
+    /*
+     * check for half carry
+     * https://stackoverflow.com/questions/8868396/game-boy-what-constitutes-a-half-carry/8874607#8874607
+     * do a 4 bit add, and then theck the 5th bit for overflow
+     */
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_H, (((rand & 0xFu) + (inc & 0xFu)) & 0x10u) == 0x10);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
     return result & 0xFFu;
 }
 
 static uint8_t gb_cpu_op_sub8(gb_cpu_t *cpu, uint8_t rand, uint8_t dec)
 {
     uint16_t result = rand - dec;
-    if (result > rand)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_CY);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
-    }
-
-    if ((result & 0xFFu) == 0x00)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_ZF);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
-    }
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, (result & 0xFFu) == 0x00);
+    gb_cpu_flag_set(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_H, (((rand & 0xFu) - (dec & 0xFu)) & 0x10u) == 0x10);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, result > rand);
 
     return result & 0xFFu;
 }
 
 static uint16_t gb_cpu_op_sub16(gb_cpu_t *cpu, uint16_t rand, uint16_t dec)
 {
+    /*
+     * note: 16 bit subtraction does not impact any flags
+     * it (seems like) it's only used for decrementing the 16 bit registers
+     */
     uint32_t result = rand - dec;
-    if (result > rand)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_CY);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
-    }
-
-    if ((result & 0xFFFFu) == 0x00)
-    {
-        gb_cpu_flag_set(cpu, GB_CPU_FLAG_ZF);
-    } else
-    {
-        gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
-    }
-
     return result & 0xFFFFu;
+}
+
+static uint8_t gb_cpu_op_sbc8(gb_cpu_t* cpu, uint8_t rand, uint8_t dec)
+{
+    return gb_cpu_op_sub8(cpu,  rand,  dec - (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY) & 0x1u));
+}
+
+static void gb_cpu_op_sbc_a_a(gb_cpu_t *cpu)
+{
+
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_sbc8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_a(cpu)));
 }
 
 /* HW instructions */
@@ -456,6 +473,11 @@ static void gb_cpu_op_ld_hl_c(gb_cpu_t *cpu)
 static void gb_cpu_op_ld_hl_d(gb_cpu_t *cpu)
 {
     gb_cpu_set_addr(cpu, gb_cpu_get_reg_hl(cpu), gb_cpu_get_reg_d(cpu));
+}
+
+static void gb_cpu_op_ld_hl_e(gb_cpu_t *cpu)
+{
+    gb_cpu_set_addr(cpu, gb_cpu_get_reg_hl(cpu), gb_cpu_get_reg_e(cpu));
 }
 
 static void gb_cpu_op_ld_hl_d16(gb_cpu_t *cpu)
@@ -513,6 +535,11 @@ static void gb_cpu_op_ld_a_e(gb_cpu_t *cpu)
     gb_cpu_set_reg_a(cpu, gb_cpu_get_reg_e(cpu));
 }
 
+static void gb_cpu_op_ld_a_h(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_get_reg_h(cpu));
+}
+
 static void gb_cpu_op_ld_a_l(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_get_reg_l(cpu));
@@ -533,6 +560,26 @@ static void gb_cpu_op_ld_l_a(gb_cpu_t *cpu)
     gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_a(cpu));
 }
 
+static void gb_cpu_op_ld_l_b(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_b(cpu));
+}
+
+static void gb_cpu_op_ld_l_c(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_c(cpu));
+}
+
+static void gb_cpu_op_ld_l_d(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_d(cpu));
+}
+
+static void gb_cpu_op_ld_l_e(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_e(cpu));
+}
+
 static void gb_cpu_op_ld_l_l(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_l(cpu));
@@ -541,6 +588,11 @@ static void gb_cpu_op_ld_l_l(gb_cpu_t *cpu)
 static void gb_cpu_op_ld_l_h(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_l(cpu, gb_cpu_get_reg_h(cpu));
+}
+
+static void gb_cpu_op_ld_l_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_l(cpu, gb_cpu_get_addr(cpu, gb_cpu_get_reg_hl(cpu)));
 }
 
 static void gb_cpu_op_ld_h_a(gb_cpu_t *cpu)
@@ -608,6 +660,16 @@ static void gb_cpu_op_ld_e_a(gb_cpu_t *cpu)
     gb_cpu_set_reg_e(cpu, gb_cpu_get_reg_a(cpu));
 }
 
+static void gb_cpu_op_ld_e_l(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_e(cpu, gb_cpu_get_reg_l(cpu));
+}
+
+static void gb_cpu_op_ld_e_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_e(cpu, gb_cpu_get_addr(cpu, gb_cpu_get_reg_hl(cpu)));
+}
+
 static void gb_cpu_op_ld_h_d8(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_h(cpu, gb_cpu_args_take_uint8(cpu));
@@ -616,6 +678,27 @@ static void gb_cpu_op_ld_h_d8(gb_cpu_t *cpu)
 static void gb_cpu_op_ld_h_b(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_h(cpu, gb_cpu_get_reg_b(cpu));
+}
+
+static void gb_cpu_op_ld_h_c(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_h(cpu, gb_cpu_get_reg_c(cpu));
+}
+
+static void gb_cpu_op_ld_h_d(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_h(cpu, gb_cpu_get_reg_d(cpu));
+}
+
+static void gb_cpu_op_ld_h_e(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_h(cpu, gb_cpu_get_reg_e(cpu));
+}
+
+
+static void gb_cpu_op_ld_l_d8(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_args_take_uint8(cpu));
 }
 
 static void gb_cpu_op_ld_a16_sp(gb_cpu_t *cpu)
@@ -627,7 +710,12 @@ static void gb_cpu_op_ld_a16_sp(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ld_sp_d16(gb_cpu_t *cpu)
 {
-    cpu->registers.SP.value = gb_cpu_args_take_uint16(cpu);
+    gb_cpu_set_sp(cpu, gb_cpu_args_take_uint16(cpu));
+}
+
+static void gb_cpu_op_ld_sp_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_set_sp(cpu, gb_cpu_get_reg_hl(cpu));
 }
 
 static void gb_cpu_op_ld_a_bc(gb_cpu_t *cpu)
@@ -675,55 +763,83 @@ static void gb_cpu_op_ld_a16_a(gb_cpu_t *cpu)
 
 /*
  * increment operations
+ * Notes:
+ * - incrementing the 16-bit registers doesnt't impact any flags, so they shouldn't use gb_cpu_op_add16
+ * - 8-bit increments don't modify the CY flag, so they should use gb_cpu_op_inc8 instead of gb_cpu_op_add8
  */
+
+static void gb_cpu_op_inc_sp(gb_cpu_t *cpu)
+{
+    gb_cpu_set_sp(cpu, gb_cpu_get_sp(cpu) + 1);
+}
+
 static void gb_cpu_op_inc_bc(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_bc(cpu, gb_cpu_op_add16(cpu, gb_cpu_get_reg_bc(cpu), 1));
+    gb_cpu_set_reg_bc(cpu, gb_cpu_get_reg_bc(cpu)+ 1);
 };
 
 static void gb_cpu_op_inc_de(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_de(cpu, gb_cpu_op_add16(cpu, gb_cpu_get_reg_de(cpu), 1));
+    gb_cpu_set_reg_de(cpu, gb_cpu_get_reg_de(cpu)+1);
 }
 
 static void gb_cpu_op_inc_hl(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_hl(cpu, gb_cpu_op_add16(cpu, gb_cpu_get_reg_hl(cpu), 1));
+    gb_cpu_set_reg_hl(cpu, gb_cpu_get_reg_hl(cpu)+1);
+}
+
+static uint8_t gb_cpu_op_inc8(gb_cpu_t *cpu, uint8_t rand)
+{
+    uint16_t result = rand + 1;
+
+    /*
+     * determine flags to set
+     * note inc8 doesn't check for carry or set the CY flag
+     */
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, (result & 0xFFu) == 0x00);
+    /*
+     * check for half carry
+     * https://stackoverflow.com/questions/8868396/game-boy-what-constitutes-a-half-carry/8874607#8874607
+     * do a 4 bit add, and then check the 5th bit for overflow
+     */
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_H, (((rand & 0xFu) + 1) & 0x10u) == 0x10);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    return result & 0xFFu;
 }
 
 static void gb_cpu_op_inc_a(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_a(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_a(cpu), 1));
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_a(cpu)));
 }
 
 static void gb_cpu_op_inc_b(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_b(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_b(cpu), 1));
+    gb_cpu_set_reg_b(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_b(cpu)));
 }
 
 static void gb_cpu_op_inc_c(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_c(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_c(cpu), 1));
+    gb_cpu_set_reg_c(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_c(cpu)));
 }
 
 static void gb_cpu_op_inc_d(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_d(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_d(cpu), 1));
+    gb_cpu_set_reg_d(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_d(cpu)));
 }
 
 static void gb_cpu_op_inc_e(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_e(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_e(cpu), 1));
+    gb_cpu_set_reg_e(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_e(cpu)));
 }
 
 static void gb_cpu_op_inc_h(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_h(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_h(cpu), 1));
+    gb_cpu_set_reg_h(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_h(cpu)));
 }
 
 static void gb_cpu_op_inc_l(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_l(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_l(cpu), 1));
+    gb_cpu_set_reg_l(cpu, gb_cpu_op_inc8(cpu, gb_cpu_get_reg_l(cpu)));
 }
 
 static void gb_cpu_op_dec_bc(gb_cpu_t *cpu)
@@ -736,35 +852,58 @@ static void gb_cpu_op_dec_de(gb_cpu_t *cpu)
     gb_cpu_set_reg_de(cpu, gb_cpu_op_sub16(cpu, gb_cpu_get_reg_de(cpu), 1));
 }
 
+/*
+ * Decrement Operations
+ * note: unlike 8-bit subtractions, 8-bit decrements don't modify the CY flag
+ */
+static uint8_t gb_cpu_op_dec8(gb_cpu_t *cpu, uint8_t rand)
+{
+    uint16_t result = rand - 1u;
+    gb_cpu_flag_set(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, (result & 0xFFu) == 0x00);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_H, (((rand & 0xFu) - 1u) & 0x10u) == 0x10);
+    return result & 0xFFu;
+}
+
+static void gb_cpu_op_dec_hl(gb_cpu_t *cpu)
+{
+    uint16_t addr = gb_cpu_get_reg_hl(cpu);
+    gb_cpu_set_addr(cpu, addr, gb_cpu_op_dec8(cpu, gb_cpu_get_addr(cpu, addr)));
+}
+
+static void gb_cpu_op_dec_a(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_a(cpu)));
+}
+
 static void gb_cpu_op_dec_b(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_b(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_b(cpu), 1));
+    gb_cpu_set_reg_b(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_b(cpu)));
 }
 
 static void gb_cpu_op_dec_c(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_c(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_c(cpu), 1));
+    gb_cpu_set_reg_c(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_c(cpu)));
 }
 
 static void gb_cpu_op_dec_d(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_d(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_d(cpu), 1));
+    gb_cpu_set_reg_d(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_d(cpu)));
 }
 
 static void gb_cpu_op_dec_e(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_e(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_e(cpu), 1));
+    gb_cpu_set_reg_e(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_e(cpu)));
 }
 
 static void gb_cpu_op_dec_h(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_h(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_h(cpu), 1));
+    gb_cpu_set_reg_h(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_h(cpu)));
 }
-
 
 static void gb_cpu_op_dec_l(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_l(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_l(cpu), 1));
+    gb_cpu_set_reg_l(cpu, gb_cpu_op_dec8(cpu, gb_cpu_get_reg_l(cpu)));
 }
 
 /*
@@ -781,6 +920,11 @@ static void gb_cpu_op_add_hl_de(gb_cpu_t *cpu)
     gb_cpu_set_reg_hl(cpu, gb_cpu_op_add16(cpu, gb_cpu_get_reg_hl(cpu), gb_cpu_get_reg_de(cpu)));
 }
 
+static void gb_cpu_op_add_hl_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_hl(cpu, gb_cpu_op_add16(cpu, gb_cpu_get_reg_hl(cpu), gb_cpu_get_reg_hl(cpu)));
+}
+
 static void gb_cpu_op_add_a_d8(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_args_take_uint8(cpu)));
@@ -789,6 +933,11 @@ static void gb_cpu_op_add_a_d8(gb_cpu_t *cpu)
 static void gb_cpu_op_add_a_b(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_b(cpu)));
+}
+
+static void gb_cpu_op_add_a_c(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_c(cpu)));
 }
 
 static void gb_cpu_op_add_a_l(gb_cpu_t *cpu)
@@ -801,9 +950,33 @@ static void gb_cpu_op_add_a_hl(gb_cpu_t *cpu)
     gb_cpu_set_reg_a(cpu, gb_cpu_op_add8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_addr(cpu, gb_cpu_get_reg_hl(cpu))));
 }
 
+static void gb_cpu_op_adc_a_d8(gb_cpu_t *cpu)
+{
+    uint8_t rand = gb_cpu_get_reg_a(cpu);
+    uint8_t arg = gb_cpu_args_take_uint8(cpu);
+    uint8_t cy = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY) & 1u;
+    uint8_t res = gb_cpu_op_add8(cpu, rand, arg + cy);
+    gb_cpu_set_reg_a(cpu, res);
+}
+
 static void gb_cpu_op_sub_d8(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_args_take_uint8(cpu)));
+}
+
+static void gb_cpu_op_sub_b(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_b(cpu), gb_cpu_args_take_uint8(cpu)));
+}
+
+static void gb_cpu_op_sub_c(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_c(cpu), gb_cpu_args_take_uint8(cpu)));
+}
+
+static void gb_cpu_op_sub_d(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_sub8(cpu, gb_cpu_get_reg_d(cpu), gb_cpu_args_take_uint8(cpu)));
 }
 
 static void gb_cpu_op_sub_e(gb_cpu_t *cpu)
@@ -818,6 +991,9 @@ static uint8_t gb_cpu_op_and8(gb_cpu_t *cpu, uint8_t rand, uint8_t arg)
 {
     rand &= arg;
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, rand == 0x00);
+    gb_cpu_flag_set(cpu, GB_CPU_FLAG_H);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
     return rand;
 }
 
@@ -825,6 +1001,9 @@ static uint8_t gb_cpu_op_or8(gb_cpu_t *cpu, uint8_t rand, uint8_t arg)
 {
     rand |= arg;
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, rand == 0x00);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
     return rand;
 }
 
@@ -832,12 +1011,20 @@ static uint8_t gb_cpu_op_xor8(gb_cpu_t *cpu, uint8_t rand, uint8_t arg)
 {
     rand ^= arg;
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, rand == 0x00);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
     return rand;
 }
 
 static void gb_cpu_op_and_d8(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_and8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_args_take_uint8(cpu)));
+}
+
+static void gb_cpu_op_or_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_or8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_addr(cpu, gb_cpu_get_reg_hl(cpu))));
 }
 
 static void gb_cpu_op_or_a(gb_cpu_t *cpu)
@@ -855,6 +1042,11 @@ static void gb_cpu_op_xor_d8(gb_cpu_t *cpu)
     gb_cpu_set_reg_a(cpu, gb_cpu_op_xor8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_args_take_uint8(cpu)));
 }
 
+static void gb_cpu_op_xor_a(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_xor8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_a(cpu)));
+}
+
 static void gb_cpu_op_xor_hl(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_xor8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_addr(cpu, gb_cpu_get_reg_hl(cpu))));
@@ -863,6 +1055,11 @@ static void gb_cpu_op_xor_hl(gb_cpu_t *cpu)
 static void gb_cpu_op_xor_c(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_xor8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_c(cpu)));
+}
+
+static void gb_cpu_op_xor_l(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_xor8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_l(cpu)));
 }
 
 /*
@@ -881,6 +1078,10 @@ static void gb_cpu_op_rotl_a(gb_cpu_t *cpu)
     /* make sure that the CY bit is set, only if the high bit was a 1 */
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, high);
 
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+
     /* store the final rotation value */
     gb_cpu_set_reg_a(cpu, value);
 }
@@ -897,6 +1098,9 @@ static void gb_cpu_op_rl_a(gb_cpu_t *cpu)
     gb_cpu_set_reg_a(cpu, (uint8_t) (value << 1u) | low);
 
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, high);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
 }
 
 static void gb_cpu_op_rrc_a(gb_cpu_t *cpu)
@@ -907,16 +1111,24 @@ static void gb_cpu_op_rrc_a(gb_cpu_t *cpu)
     /* @formatter:on */
 
     /* rotate one to the right, flip the 7th bit if necessary, store in A */
-    gb_cpu_set_reg_a(cpu, ((uint8_t) (low << 7u) | (uint8_t) (value >> 1u)));
+    uint8_t  result = ((uint8_t) (low << 7u) | (uint8_t) (value >> 1u));
+    gb_cpu_set_reg_a(cpu, result);
 
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, low);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
 }
 
 static uint8_t gb_cpu_op_rr8(gb_cpu_t *cpu, uint8_t rand)
 {
+    bool cy = (rand & 1u) == 1u; /* set carry if the 0th bit, which is getting rotated out, is set */
     rand >>= 1u;
     rand = gb_cpu_bit_set_cond(rand, 7, gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY));
-    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, rand == 0x00);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, cy);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF); /* note: surprisingly, RR clears the ZF flag */
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
     return rand;
 }
 
@@ -935,17 +1147,50 @@ static void gb_cpu_op_rr_d(gb_cpu_t *cpu)
     gb_cpu_set_reg_d(cpu, gb_cpu_op_rr8(cpu, gb_cpu_get_reg_d(cpu)));
 }
 
+static void gb_cpu_op_rr_e(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_e(cpu, gb_cpu_op_rr8(cpu, gb_cpu_get_reg_e(cpu)));
+}
+
 /*
  * Shift Operations
  */
 static void gb_cpu_op_srl_b(gb_cpu_t *cpu)
 {
-    uint8_t value = gb_cpu_get_reg_b(cpu) >> 1u;
+    uint8_t value = gb_cpu_get_reg_b(cpu);
+    bool cy = (value & 1u) == 1u;
+
+    value >>= 1u;
     assert((value >> 7u) == 0);
 
     gb_cpu_set_reg_b(cpu, value);
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, value == 0);
-    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, (value & 1u) == 1u);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, cy);
+
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+}
+
+/*
+ * Swap Operations
+ */
+static uint8_t gb_cpu_op_swap8(gb_cpu_t* cpu, uint8_t rand)
+{
+    uint8_t upper = (rand << 4u);
+    uint8_t lower = (rand >> 4u);
+
+    uint8_t result = upper | lower;
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, result == 0);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_CY);
+
+    return result;
+}
+
+static void gb_cpu_op_swap_a(gb_cpu_t* cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_swap8(cpu, gb_cpu_get_reg_a(cpu)));
 }
 
 /*
@@ -999,8 +1244,7 @@ static void gb_cpu_op_pop_bc(gb_cpu_t *cpu)
 static void gb_cpu_op_jp_nz_a16(gb_cpu_t *cpu)
 {
     uint16_t addr = gb_cpu_args_take_uint16(cpu);
-
-    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_set_pc(cpu, addr);
     }
@@ -1008,7 +1252,12 @@ static void gb_cpu_op_jp_nz_a16(gb_cpu_t *cpu)
 
 static void gb_cpu_op_jr_s8(gb_cpu_t *cpu)
 {
-    gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + gb_cpu_args_take_int8(cpu));
+    /*
+     * getting the argument needs to happen before the gb_cpu_get_pc() call,
+     * so that pc is past the argument when calculating the absolute address from the relative jump
+     */
+    int8_t relative = gb_cpu_args_take_int8(cpu);
+    gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + relative);
 }
 
 static void gb_cpu_op_jr_z_s8(gb_cpu_t *cpu)
@@ -1041,7 +1290,7 @@ static void gb_cpu_op_jr_nc_s8(gb_cpu_t *cpu)
 static void gb_cpu_op_jr_c_s8(gb_cpu_t *cpu)
 {
     int8_t relative = gb_cpu_args_take_int8(cpu);
-    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
     {
         gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + relative);
     }
@@ -1052,12 +1301,42 @@ static void gb_cpu_op_jp_a16(gb_cpu_t *cpu)
     gb_cpu_set_pc(cpu, gb_cpu_args_take_uint16(cpu));
 }
 
+static void gb_cpu_op_jp_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_set_pc(cpu, gb_cpu_get_reg_hl(cpu));
+}
+
 /* comparison operations */
 
 static void gb_cpu_op_cp_a(gb_cpu_t *cpu)
 {
     uint8_t value = gb_cpu_get_reg_a(cpu);
     gb_cpu_op_sub8(cpu, value, value);
+}
+
+static void gb_cpu_op_cp_b(gb_cpu_t *cpu)
+{
+    gb_cpu_op_sub8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_b(cpu));
+}
+
+static void gb_cpu_op_cp_c(gb_cpu_t *cpu)
+{
+    gb_cpu_op_sub8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_c(cpu));
+}
+
+static void gb_cpu_op_cp_d(gb_cpu_t *cpu)
+{
+    gb_cpu_op_sub8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_d(cpu));
+}
+
+static void gb_cpu_op_cp_e(gb_cpu_t *cpu)
+{
+    gb_cpu_op_sub8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_reg_e(cpu));
+}
+
+static void gb_cpu_op_cp_hl(gb_cpu_t *cpu)
+{
+    gb_cpu_op_sub8(cpu, gb_cpu_get_reg_a(cpu), gb_cpu_get_addr(cpu, gb_cpu_get_reg_hl(cpu)));
 }
 
 static void gb_cpu_op_cp_d8(gb_cpu_t *cpu)
@@ -1070,6 +1349,8 @@ static void gb_cpu_op_cp_d8(gb_cpu_t *cpu)
 static void gb_cpu_op_flag_ccy(gb_cpu_t *cpu)
 {
     gb_cpu_flag_flip(cpu, GB_CPU_FLAG_CY);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
 }
 
 static void gb_cpu_call(gb_cpu_t *cpu, uint16_t location)
@@ -1123,6 +1404,22 @@ static void gb_cpu_op_ret_c(gb_cpu_t *cpu)
     }
 }
 
+static void gb_cpu_op_ret_nc(gb_cpu_t *cpu)
+{
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    {
+        gb_cpu_ret(cpu);
+    }
+}
+
+static void gb_cpu_op_ret_z(gb_cpu_t *cpu)
+{
+    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    {
+        gb_cpu_ret(cpu);
+    }
+}
+
 static void gb_cpu_op_ret_nz(gb_cpu_t *cpu)
 {
     if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
@@ -1131,8 +1428,82 @@ static void gb_cpu_op_ret_nz(gb_cpu_t *cpu)
     }
 }
 
+/*
+ * Complement instructions
+ */
 
-/* misc instructions */
+static uint8_t gb_cpu_op_cpl8(gb_cpu_t *cpu, uint8_t rand)
+{
+    gb_cpu_flag_set(cpu, GB_CPU_FLAG_N);
+    gb_cpu_flag_set(cpu, GB_CPU_FLAG_H);
+
+    return ~rand;
+}
+
+static void gb_cpu_op_cpl_a(gb_cpu_t *cpu)
+{
+    gb_cpu_set_reg_a(cpu, gb_cpu_op_cpl8(cpu, gb_cpu_get_reg_a(cpu)));
+}
+
+/*
+ * BCD instructions
+ * https://ehaskins.com/2018-01-30%20Z80%20DAA/
+ */
+
+uint16_t gb_cpu_daa(uint8_t input, bool sub, bool half, bool carry, bool *set_carry)
+{
+    uint16_t value = input;
+
+    if(sub) {
+        if(carry)
+        {
+            value -= 0x60u;
+            *set_carry = true;
+        }
+
+        if(half)
+        {
+            value = (value - 0x6u) & 0xFFu;
+        }
+    }
+    else {
+        if(carry || value > 0x99u)
+        {
+            value += 0x60u;
+            *set_carry = true;
+        }
+        if(half || (value & 0x0Fu) > 0x09u)
+        {
+            value += 0x6u;
+        }
+    }
+
+    if((value & 0x100u) == 0x100)
+        *set_carry = true;
+
+    return value & 0xFFu;
+}
+
+static void gb_cpu_op_daa(gb_cpu_t *cpu)
+{
+    bool sub = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N),
+           h = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H),
+           c = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY);
+
+    bool set_carry = false;
+    uint16_t value = gb_cpu_daa(gb_cpu_get_reg_a(cpu), sub, h, c, &set_carry);
+
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_ZF, value == 0x00u);
+    gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, set_carry);
+    gb_cpu_flag_clr(cpu, GB_CPU_FLAG_H);
+
+    gb_cpu_set_reg_a(cpu, value & 0x00FFu);
+}
+
+
+/*
+ * misc instructions
+ */
 static void gb_cpu_op_di(gb_cpu_t *cpu)
 {
     cpu->memory->interrupt_enable_flag = 0x0;
@@ -1159,7 +1530,8 @@ static bool gb_cpu_halted(gb_cpu_t *cpu)
 
 static const gb_cpu_instruction_t *gb_cpu_next_instr(gb_cpu_t *cpu)
 {
-    uint8_t code = gb_cpu_get_addr(cpu, gb_cpu_get_and_inc_pc(cpu));
+    uint16_t pc = gb_cpu_get_and_inc_pc(cpu);
+    uint8_t code = gb_cpu_get_addr(cpu, pc);
 
     const gb_cpu_instruction_t *instr = &cpu->instruction_set[code];
     assert(instr->op.code == code);
@@ -1386,23 +1758,47 @@ void gb_cpu_step(gb_cpu_t *cpu)
     }
 
     /* run the next instruction */
-    const char *msg = "executing instruction @ 0x%04x: 0x%04x 0x%02x 0x%02x: %s\n";
+    const char *msg = "executing instruction @ 0x%04X: 0x%04X 0x%02X 0x%02X: %20s; " /* pc, instruction & args */
+                      "sp: 0x%04X; a: 0x%02X f: 0x%02X b: 0x%02X c: 0x%02X d: 0x%02X e: 0x%02X l: 0x%02X " /* SP & 8 bit registers */
+                      "af: 0x%04X bc: 0x%04X de: 0x%04X hl: 0x%04X " /* 16 bit registers */
+                      "z: %x n: %x h: %x c: %x\n"; /* flags */
+    uint8_t args[2] = {0, 0};
     switch (instr->width)
     {
-        case 1:
-            printf(msg, pc, instr->op.code, 0, 0, instr->disasm);
-            break;
+        case 1: break;
         case 2:
-            printf(msg, pc, instr->op.code, gb_cpu_args_peek(cpu, 0), 0, instr->disasm);
+            args[0] = gb_cpu_args_peek(cpu, 0);
             break;
         case 3:
-            printf(msg, pc, instr->op.code, gb_cpu_args_peek(cpu, 0), gb_cpu_args_peek(cpu, 1), instr->disasm);
+            args[0] = gb_cpu_args_peek(cpu, 0);
+            args[1] = gb_cpu_args_peek(cpu, 1);
             break;
         default:
             gb_cpu_abort(cpu, "instruction has invalid width");
             break;
     }
-    fflush(stdout);
+
+    /* @formatter:off */
+    fprintf(stderr, msg, pc, instr->op.code, args[0], args[1], instr->disasm,
+        gb_cpu_get_sp(cpu),
+        gb_cpu_get_reg_a(cpu),
+        gb_cpu_get_reg_af(cpu) & 0x00FFu,
+        gb_cpu_get_reg_b(cpu),
+        gb_cpu_get_reg_c(cpu),
+        gb_cpu_get_reg_d(cpu),
+        gb_cpu_get_reg_e(cpu),
+        gb_cpu_get_reg_l(cpu),
+        gb_cpu_get_reg_af(cpu),
+        gb_cpu_get_reg_bc(cpu),
+        gb_cpu_get_reg_de(cpu),
+        gb_cpu_get_reg_hl(cpu),
+        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF),
+        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N),
+        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H),
+        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY));
+    /* @formatter:on */
+
+    // fflush(stdout);
     instr->exec(cpu);
 }
 
@@ -1413,11 +1809,12 @@ void gb_cpu_run(gb_cpu_t *cpu)
     do
     {
         gb_cpu_step(cpu);
+        gb_ppu_run(cpu->ppu);
         gb_cpu_handle_interrupts(cpu);
     } while (!gb_cpu_halted(cpu));
 }
 
-gb_cpu_t *gb_cpu_new(gb_memory_t *memory)
+gb_cpu_t *gb_cpu_new(gb_memory_t *memory, gb_ppu_t *ppu)
 {
     /* create new cpu */
     gb_cpu_t *cpu = calloc(1, sizeof *cpu);
@@ -1428,6 +1825,11 @@ gb_cpu_t *gb_cpu_new(gb_memory_t *memory)
     /* copy in the default instruction set */
     memcpy((gb_cpu_instruction_t *) (cpu->instruction_set), instructions, sizeof(cpu->instruction_set));
     memcpy((gb_cpu_instruction_t *) (cpu->cb_instruction_set), cb_instructions, sizeof(cpu->cb_instruction_set));
+
+    /* install ppu */
+    cpu->ppu = ppu;
+
+
     /* set up the program counter register to start at the correct address */
     gb_cpu_set_pc(cpu, GB_CPU_START_ADDR);
 
@@ -1482,7 +1884,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register B by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_b,
     },
     {
@@ -1491,7 +1893,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register B by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_b,
     },
     {
@@ -1550,7 +1952,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register pair BC by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_bc,
     },
     {
@@ -1559,7 +1961,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register C by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_c,
     },
     {
@@ -1568,7 +1970,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register C by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_c,
     },
     {
@@ -1628,7 +2030,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register pair DE by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_de,
     },
     {
@@ -1637,7 +2039,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register D by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_d,
     },
     {
@@ -1646,7 +2048,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register D by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_d,
     },
     {
@@ -1703,7 +2105,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register pair DE by one.",
         .width  = 1,
         .cycles = 2,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_de,
     },
     {
@@ -1712,7 +2114,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register E by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_e,
     },
     {
@@ -1721,7 +2123,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register E by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_e,
     },
     NOT_IMPLEMENTED(0x1E),
@@ -1749,7 +2151,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .op     = {.code = 0x21},
         .disasm = "LD HL,d16",
         .desc   = "load next 16 bytes of data into register HL",
-        .width  = 1,
+        .width  = 3,
         .cycles = 3,
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_hl_d16,
@@ -1770,7 +2172,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register pair HL by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_hl,
     },
     {
@@ -1779,7 +2181,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register H by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_h,
     },
     {
@@ -1788,7 +2190,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register H by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_h,
     },
     {
@@ -1800,7 +2202,15 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_h_d8,
     },
-    NOT_IMPLEMENTED(0x27),
+    {
+        .op = {.code = 0x27 },
+        .disasm = "DAA",
+        .desc   = "Adjust the A register to a binary coded decimal (BCD) number after BCD addition and subtraction operations",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_daa,
+    },
     {
         .op = {.code = 0x28 },
         .disasm = "JR Z,s8",
@@ -1812,7 +2222,15 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_jr_z_s8,
     },
-    NOT_IMPLEMENTED(0x29),
+    {
+        .op     = {.code = 0x29},
+        .disasm = "ADD HL,HL",
+        .desc   = "add the contents of register pair HL to register pair HL. store the result in register pair HL",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_add_hl_hl,
+    },
     {
         .op     = {.code = 0x2A},
         .disasm = "LD A,(HL+)",
@@ -1830,7 +2248,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "increment contents of register L by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_l,
     },
     {
@@ -1839,11 +2257,27 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "decrement contents of register L by one.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_dec_l,
     },
-    NOT_IMPLEMENTED(0x2E),
-    NOT_IMPLEMENTED(0x2F),
+    {
+        .op     = {.code = 0x2E},
+        .disasm = "LD L,d8",
+        .desc   = "load the immediate 8-bit operand d8 into register L. ",
+        .width  = 2,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_l_d8,
+    },
+    {
+        .op     = {.code = 0x2F},
+        .disasm = "CPL A",
+        .desc   = "take ones compliment (i.e, flip all bits) of register A.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_N | GB_CPU_FLAG_H,
+        .exec   = gb_cpu_op_cpl_a,
+    },
     {
         .op = {.code = 0x30 },
         .disasm = "JR NC,s8",
@@ -1874,9 +2308,25 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_hl_dec_a,
     },
-    NOT_IMPLEMENTED(0x33),
+    {
+        .op     = {.code = 0x33},
+        .disasm = "INC SP",
+        .desc   = "increment contents of register SP by one",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_inc_sp,
+    },
     NOT_IMPLEMENTED(0x34),
-    NOT_IMPLEMENTED(0x35),
+    {
+        .op     = {.code = 0x35},
+        .disasm = "DEC (HL)",
+        .desc   = "Decrement the contents of memory specified by register HL by one.",
+        .width  = 1,
+        .cycles = 3,
+        .flags  =  GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_dec_hl,
+    },
     {
         .op     = {.code = 0x36},
         .disasm = "LD (HL),d8",
@@ -1906,12 +2356,20 @@ const gb_cpu_instruction_t instructions[256] = {
         .op     = {.code = 0x3C},
         .disasm = "INC A",
         .desc   = "Increment the contents of register A by one.",
-        .width  = 2,
-        .cycles = 2,
-        .flags  =  GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
+        .width  = 1,
+        .cycles = 1,
+        .flags  =  GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_inc_a,
     },
-    NOT_IMPLEMENTED(0x3D),
+    {
+        .op     = {.code = 0x3D},
+        .disasm = "DEC A",
+        .desc   = "Decrement the contents of register A by one.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  =  GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_dec_a,
+    },
     {
         .op     = {.code = 0x3E},
         .disasm = "LD A,d8",
@@ -2007,8 +2465,24 @@ const gb_cpu_instruction_t instructions[256] = {
     NOT_IMPLEMENTED(0x5A),
     NOT_IMPLEMENTED(0x5B),
     NOT_IMPLEMENTED(0x5C),
-    NOT_IMPLEMENTED(0x5D),
-    NOT_IMPLEMENTED(0x5E),
+    {
+        .op     = {.code = 0x5D},
+        .disasm = "LD E,L",
+        .desc   = "Load the contents of register L into the register E.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_e_l,
+    },
+    {
+        .op     = {.code = 0x5E},
+        .disasm = "LD E,(HL)",
+        .desc   = "load the contents of memory specified by register pair HL into register e.",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_e_hl,
+    },
     {
         .op     = {.code = 0x5F},
         .disasm = "LD E,A",
@@ -2027,9 +2501,33 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_h_b,
     },
-    NOT_IMPLEMENTED(0x60),
-    NOT_IMPLEMENTED(0x62),
-    NOT_IMPLEMENTED(0x63),
+    {
+        .op     = {.code = 0x61},
+        .disasm = "LD H,C",
+        .desc   = "Load the contents of register C into the register H.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_h_c,
+    },
+    {
+        .op     = {.code = 0x62},
+        .disasm = "LD H,D",
+        .desc   = "Load the contents of register D into the register H.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_h_d,
+    },
+    {
+        .op     = {.code = 0x63},
+        .disasm = "LD H,E",
+        .desc   = "Load the contents of register E into the register H.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_h_e,
+    },
     NOT_IMPLEMENTED(0x64),
     NOT_IMPLEMENTED(0x65),
     {
@@ -2041,11 +2539,51 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_h_hl,
     },
-    NOT_IMPLEMENTED(0x67),
-    NOT_IMPLEMENTED(0x68),
-    NOT_IMPLEMENTED(0x69),
-    NOT_IMPLEMENTED(0x6A),
-    NOT_IMPLEMENTED(0x6B),
+    {
+        .op     = {.code = 0x67},
+        .disasm = "LD H,A",
+        .desc   = "Load the contents of register A into register H",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_h_a,
+    },
+    {
+        .op     = {.code = 0x68},
+        .disasm = "LD L,B",
+        .desc   = "Load the contents of register B into register L",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_l_b,
+    },
+    {
+        .op     = {.code = 0x69},
+        .disasm = "LD L,C",
+        .desc   = "Load the contents of register C into register L",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_l_c,
+    },
+    {
+        .op     = {.code = 0x6A},
+        .disasm = "LD L,D",
+        .desc   = "Load the contents of register D into register L",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_l_d,
+    },
+    {
+        .op     = {.code = 0x6B},
+        .disasm = "LD L,E",
+        .desc   = "Load the contents of register E into register L",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_l_e,
+    },
     {
         .op     = {.code = 0x6C},
         .disasm = "LD L,H",
@@ -2064,7 +2602,15 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_l_l,
     },
-    NOT_IMPLEMENTED(0x6E),
+    {
+        .op     = {.code = 0x6E},
+        .disasm = "LD L,(HL)",
+        .desc   = "load the contents of memory specified by register pair HL into register L.",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_l_hl,
+    },
     {
         .op     = {.code = 0x6F},
         .disasm = "LD L,A",
@@ -2101,7 +2647,15 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_ld_hl_d,
     },
-    NOT_IMPLEMENTED(0x73),
+    {
+        .op     = {.code = 0x73},
+        .disasm = "LD (HL),E",
+        .desc   = "load the contents of register E into the memory location specified by register HL",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_hl_e,
+    },
     NOT_IMPLEMENTED(0x74),
     NOT_IMPLEMENTED(0x75),
     NOT_IMPLEMENTED(0x76),
@@ -2157,7 +2711,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .width  = 1,
         .cycles = 1,
         .flags  = GB_CPU_FLAG_NONE,
-        .exec   = gb_cpu_op_ld_h_a,
+        .exec   = gb_cpu_op_ld_a_h,
     },
     {
         .op     = {.code = 0x7D},
@@ -2196,7 +2750,15 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_add_a_b,
     },
-    NOT_IMPLEMENTED(0x81),
+    {
+        .op     = {.code = 0x81},
+        .disasm = "ADD A,C",
+        .desc   = "load the contents of register C into register A",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_add_a_c,
+    },
     NOT_IMPLEMENTED(0x82),
     NOT_IMPLEMENTED(0x83),
     NOT_IMPLEMENTED(0x84),
@@ -2228,9 +2790,36 @@ const gb_cpu_instruction_t instructions[256] = {
     NOT_IMPLEMENTED(0x8D),
     NOT_IMPLEMENTED(0x8E),
     NOT_IMPLEMENTED(0x8F),
-    NOT_IMPLEMENTED(0x90),
-    NOT_IMPLEMENTED(0x91),
-    NOT_IMPLEMENTED(0x92),
+    {
+        .op     = {.code = 0x90},
+        .disasm = "SUB B",
+        .desc   = "Subtract the contents of register C from the contents of register A, "
+                  "and store the results in register A.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_N | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_sub_b,
+    },
+    {
+        .op     = {.code = 0x91},
+        .disasm = "SUB C",
+        .desc   = "Subtract the contents of register C from the contents of register A, "
+                  "and store the results in register A.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_N | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_sub_c,
+    },
+    {
+        .op     = {.code = 0x92},
+        .disasm = "SUB D",
+        .desc   = "Subtract the contents of register D from the contents of register A, "
+                  "and store the results in register A.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_N | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_sub_d,
+    },
     {
         .op     = {.code = 0x93},
         .disasm = "SUB E",
@@ -2238,7 +2827,7 @@ const gb_cpu_instruction_t instructions[256] = {
                   "and store the results in register A.",
         .width  = 1,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_N | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_sub_e,
     },
     NOT_IMPLEMENTED(0x94),
@@ -2252,7 +2841,16 @@ const gb_cpu_instruction_t instructions[256] = {
     NOT_IMPLEMENTED(0x9C),
     NOT_IMPLEMENTED(0x9D),
     NOT_IMPLEMENTED(0x9E),
-    NOT_IMPLEMENTED(0x9F),
+    {
+        .op     = {.code = 0x9F},
+        .disasm = "SBC A,A",
+        .desc   = "Subtract the contents of register A and the CY flag from the contents of register A, "
+                  "and store the results in register A.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_N | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_sbc_a_a,
+    },
     NOT_IMPLEMENTED(0xA0),
     NOT_IMPLEMENTED(0xA1),
     NOT_IMPLEMENTED(0xA2),
@@ -2275,7 +2873,16 @@ const gb_cpu_instruction_t instructions[256] = {
     NOT_IMPLEMENTED(0xAA),
     NOT_IMPLEMENTED(0xAB),
     NOT_IMPLEMENTED(0xAC),
-    NOT_IMPLEMENTED(0xAD),
+    {
+        .op     = {.code = 0xAD},
+        .disasm = "XOR L",
+        .desc   = "Take the logical XOR for each bit of the contents of register L, and the contents of register A. "
+                  "Store the results in register A.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_xor_l,
+    },
     {
         .op     = {.code = 0xAE},
         .disasm = "XOR (HL)",
@@ -2286,7 +2893,16 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_ZF,
         .exec   = gb_cpu_op_xor_hl,
     },
-    NOT_IMPLEMENTED(0xAF),
+    {
+        .op     = {.code = 0xAF},
+        .disasm = "XOR A",
+        .desc   = "Take the logical XOR for each bit of register A, and the contents of register A. "
+                  "Store the results in register A.",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_xor_a,
+    },
     NOT_IMPLEMENTED(0xB0),
     {
         .op     = {.code = 0xB1},
@@ -2302,7 +2918,16 @@ const gb_cpu_instruction_t instructions[256] = {
     NOT_IMPLEMENTED(0xB3),
     NOT_IMPLEMENTED(0xB4),
     NOT_IMPLEMENTED(0xB5),
-    NOT_IMPLEMENTED(0xB6),
+    {
+        .op     = {.code = 0xB6},
+        .disasm = "OR (HL)",
+        .desc   = "Take the logical OR for each bit of the contents of memory specified by register HL, and the contents of register A. "
+                  "Store the results in register A.",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_or_hl,
+    },
     {
         .op     = {.code = 0xB7},
         .disasm = "OR A",
@@ -2313,13 +2938,63 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_ZF,
         .exec   = gb_cpu_op_or_a,
     },
-    NOT_IMPLEMENTED(0xB8),
-    NOT_IMPLEMENTED(0xB9),
-    NOT_IMPLEMENTED(0xBA),
-    NOT_IMPLEMENTED(0xBB),
+    {
+        .op = {.code = 0xB8 },
+        .disasm = "CP B",
+        .desc   = "compare the register B to the register A by calculating A-B, and set "
+                  "the Z flag if they are equal.  The execution of this instruction does not "
+                  "affect the contents of register A",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_cp_b,
+    },
+    {
+        .op = {.code = 0xB9 },
+        .disasm = "CP C",
+        .desc   = "compare the register D to the register A by calculating A-C, and set "
+                  "the Z flag if they are equal.  The execution of this instruction does not "
+                  "affect the contents of register A",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_cp_c,
+    },
+    {
+        .op = {.code = 0xBA },
+        .disasm = "CP D",
+        .desc   = "compare the register D to the register A by calculating A-D, and set "
+                  "the Z flag if they are equal.  The execution of this instruction does not "
+                  "affect the contents of register A",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_cp_d,
+    },
+    {
+        .op = {.code = 0xBB },
+        .disasm = "CP E",
+        .desc   = "compare the register E to the register A by calculating A-E, and set "
+                  "the Z flag if they are equal.  The execution of this instruction does not "
+                  "affect the contents of register A",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_cp_e,
+    },
     NOT_IMPLEMENTED(0xBC),
     NOT_IMPLEMENTED(0xBD),
-    NOT_IMPLEMENTED(0xBE),
+    {
+        .op = {.code = 0xBE },
+        .disasm = "CP (HL)",
+        .desc   = "compare the contents of memory specified by register HL and the register A by calculating A-(HL), and set "
+                  "the Z flag if they are equal.  The execution of this instruction does not "
+                  "affect the contents of register A",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_cp_hl,
+    },
     {
         .op = {.code = 0xBF },
         .disasm = "CP A",
@@ -2405,7 +3080,16 @@ const gb_cpu_instruction_t instructions[256] = {
         .exec   = gb_cpu_op_add_a_d8,
     },
     NOT_IMPLEMENTED(0xC7),
-    NOT_IMPLEMENTED(0xC8),
+    {
+        .op = {.code = 0xC8 },
+        .disasm = "RET Z",
+        .desc   = "If the Z flag is 1, control is returned to the source program by popping from the memory stack "
+                  "the value that was pushed to the stack when the subroutine was called.",
+        .width  = 1,
+        .cycles = 5,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ret_z,
+    },
     {
         .op = {.code = 0xC9 },
         .disasm = "RET",
@@ -2441,9 +3125,26 @@ const gb_cpu_instruction_t instructions[256] = {
         .flags  = GB_CPU_FLAG_NONE,
         .exec   = gb_cpu_op_call_a16,
     },
-    NOT_IMPLEMENTED(0xCE),
+    {
+        .op     = {.code = 0xCE},
+        .disasm = "ADC A,d8",
+        .desc   = "add the immediate 8-bit operand d8 to register A, as well as the carry flag CY. store the results in register A.",
+        .width  = 2,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_adc_a_d8,
+    },
     NOT_IMPLEMENTED(0xDF),
-    NOT_IMPLEMENTED(0xD0),
+    {
+        .op = {.code = 0xD0 },
+        .disasm = "RET NC",
+        .desc   = "If the C flag is 0, control is returned to the source program by popping from the memory stack "
+                  "the value that was pushed to the stack when the subroutine was called.",
+        .width  = 1,
+        .cycles = 5,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ret_nc,
+    },
     {
         .op = {.code = 0xD1 },
         .disasm = "POP DE",
@@ -2470,7 +3171,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .disasm = "SUB d8",
         .desc   = "Subtract the contents of the immediate 8-bit operand d8 from the contents of register A, "
                   "and store the results in register A.",
-        .width  = 1,
+        .width  = 2,
         .cycles = 1,
         .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_sub_d8,
@@ -2530,14 +3231,23 @@ const gb_cpu_instruction_t instructions[256] = {
         .disasm = "AND d8",
         .desc   = "Take the logical ANd for each bit of the immediate 8-bit operand, and the contents of register A. "
                   "Store the results in register A.",
-        .width  = 1,
+        .width  = 2,
         .cycles = 1,
-        .flags  = GB_CPU_FLAG_ZF,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_H,
         .exec   = gb_cpu_op_and_d8,
     },
     NOT_IMPLEMENTED(0xE7),
     NOT_IMPLEMENTED(0xE8),
-    NOT_IMPLEMENTED(0xE9),
+    {
+        .op = {.code = 0xE9 },
+        .disasm = "JP HL",
+        .desc   = "load the contents of register pair HL into the program counter. "
+                  "register pair HL specifies the address of the subsequently executed instruction.",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_jp_hl,
+    },
     {
         .op = {.code = 0xEA },
         .disasm = "LD (a16),A",
@@ -2557,7 +3267,7 @@ const gb_cpu_instruction_t instructions[256] = {
                   "Store the results in register A.",
         .width  = 1,
         .cycles = 2,
-        .flags  = GB_CPU_FLAG_ZF,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_N | GB_CPU_FLAG_H | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_xor_d8,
     },
     NOT_IMPLEMENTED(0xEF),
@@ -2606,7 +3316,15 @@ const gb_cpu_instruction_t instructions[256] = {
     NOT_IMPLEMENTED(0xF6),
     NOT_IMPLEMENTED(0xF7),
     NOT_IMPLEMENTED(0xF8),
-    NOT_IMPLEMENTED(0xF9),
+    {
+        .op     = {.code = 0xF9},
+        .disasm = "LD SP,HL",
+        .desc   = "load the contents of register pair HL in the stack pointer SP",
+        .width  = 1,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_NONE,
+        .exec   = gb_cpu_op_ld_sp_hl,
+    },
     {
         .op     = {.code = 0xFA},
         .disasm = "LD A,(a16)",
@@ -2625,7 +3343,7 @@ const gb_cpu_instruction_t instructions[256] = {
         .desc   = "compare the register A to the immediate 8 bit operand d8 by calculating A-d8 and "
                   "the Z flag if they are equal.  The execution of this instruction does not "
                   "affect the contents of register A",
-        .width  = 1,
+        .width  = 2,
         .cycles = 1,
         .flags  = GB_CPU_FLAG_ZF,
         .exec   = gb_cpu_op_cp_d8,
@@ -2692,7 +3410,15 @@ const gb_cpu_instruction_t cb_instructions[256] = {
         .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
         .exec   = gb_cpu_op_rr_d,
     },
-    NOT_IMPLEMENTED(0xCB1B),
+    {
+        .op     = {.code = 0xCB1B},
+        .disasm = "RR D",
+        .desc   = "Rotate contents of register E to the right. Store the previous contents of flag CY in bit 7 of register E.",
+        .width  = 2,
+        .cycles = 2,
+        .flags  = GB_CPU_FLAG_ZF | GB_CPU_FLAG_CY,
+        .exec   = gb_cpu_op_rr_e,
+    },
     NOT_IMPLEMENTED(0xCB1C),
     NOT_IMPLEMENTED(0xCB1D),
     NOT_IMPLEMENTED(0xCB1E),
@@ -2720,7 +3446,15 @@ const gb_cpu_instruction_t cb_instructions[256] = {
     NOT_IMPLEMENTED(0xCB34),
     NOT_IMPLEMENTED(0xCB35),
     NOT_IMPLEMENTED(0xCB36),
-    NOT_IMPLEMENTED(0xCB37),
+    {
+        .op     = {.code = 0xCB37},
+        .disasm = "SWAP A",
+        .desc   = "swap the contents of the lower order bits (0-3) with the higher order bits ",
+        .width  = 1,
+        .cycles = 1,
+        .flags  = GB_CPU_FLAG_ZF,
+        .exec   = gb_cpu_op_swap_a,
+    },
     {
         .op     = {.code = 0xCB38},
         .disasm = "SRL B",

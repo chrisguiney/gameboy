@@ -1,8 +1,10 @@
-set(
-        SOURCES
-        cpu.c
-        memory.c
-        cartridge.c cartridge.h gb.c gb.h)
+set(SOURCES
+    cpu.c
+    memory.c
+    cartridge.c
+    gb.c
+    ppu.c
+)
 
-add_library(libgb ${SOURCES})
-target_compile_options(libgb PRIVATE -Wall -Werror -ggdb3 -O0)
+add_library(gb ${SOURCES})
+target_compile_options(gb PRIVATE -Wall -Werror -ggdb3 -O0)

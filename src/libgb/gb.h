@@ -14,16 +14,19 @@ extern "C" {
 #include <stdbool.h>
 
 struct gb_memory_t;
+struct gb_ppu_t;
 struct gb_cpu_t;
 struct gb_cartridge_t;
 
 typedef struct gb_memory_t gb_memory_t;
+typedef struct gb_ppu_t gb_ppu_t;
 typedef struct gb_cpu_t gb_cpu_t;
 typedef struct gb_cartridge_t gb_cartridge_t;
 
 typedef struct gb_console
 {
     gb_memory_t *memory;
+    gb_ppu_t *ppu;
     gb_cpu_t *cpu;
     gb_cartridge_t *cartridge;
 

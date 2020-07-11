@@ -38,10 +38,12 @@ uint8_t gb_cpu_bit_set_cond(uint8_t x, uint8_t n, bool v);
 uint8_t gb_cpu_bit_set(uint8_t x, uint8_t n);
 uint8_t gb_cpu_bit_clr(uint8_t x, uint8_t n);
 
+uint16_t gb_cpu_daa(uint8_t input, bool sub, bool half, bool carry, bool *set_carry);
+
 void gb_cpu_step(gb_cpu_t *cpu);
 void gb_cpu_run(gb_cpu_t *cpu);
 
-gb_cpu_t *gb_cpu_new(gb_memory_t *memory);
+gb_cpu_t *gb_cpu_new(gb_memory_t *memory, gb_ppu_t *ppu);
 
 const char *gb_cpu_strerr(gb_cpu_t *cpu);
 

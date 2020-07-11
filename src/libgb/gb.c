@@ -6,6 +6,7 @@
 #include "memory.h"
 #include "cpu.h"
 #include "cartridge.h"
+#include "ppu.h"
 
 #include <string.h>
 
@@ -54,7 +55,8 @@ gb_console_t *gb_console_new(const char *cartridge_path)
 {
     gb_console_t *console = calloc(1, sizeof *console);
     console->memory       = gb_memory_new();
-    console->cpu          = gb_cpu_new(console->memory);
+    console->ppu          = gb_ppu_new();
+    console->cpu          = gb_cpu_new(console->memory, console->ppu);
 
     gb_cartridge_load(console, cartridge_path);
 
