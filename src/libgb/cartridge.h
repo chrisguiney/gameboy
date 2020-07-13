@@ -18,6 +18,8 @@ const char *gb_cartridge_strerr(gb_cartridge_t *cartridge);
 
 bool gb_cartridge_load(gb_console_t *console, const char *path);
 
+const char* gb_cartridge_filename(gb_console_t *console);
+
 #ifdef __cplusplus
 };
 #endif

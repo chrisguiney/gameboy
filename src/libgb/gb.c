@@ -67,3 +67,44 @@ void gb_console_run(gb_console_t *console)
 {
     gb_cpu_run(console->cpu);
 }
+
+void gb_console_step(gb_console_t *console)
+{
+    gb_cpu_step(console->cpu);
+    gb_ppu_run(console->ppu);
+}
+
+uint16_t gb_console_get_register_af(gb_console_t *console)
+{
+    return gb_cpu_get_reg_af(console->cpu);
+}
+
+uint16_t gb_console_get_register_bc(gb_console_t *console)
+{
+    return gb_cpu_get_reg_bc(console->cpu);
+}
+
+uint16_t gb_console_get_register_de(gb_console_t *console)
+{
+    return gb_cpu_get_reg_de(console->cpu);
+}
+
+uint16_t gb_console_get_register_hl(gb_console_t *console)
+{
+    return gb_cpu_get_reg_de(console->cpu);
+}
+
+uint16_t gb_console_get_register_pc(gb_console_t *console)
+{
+    return gb_cpu_get_pc(console->cpu);
+}
+
+uint16_t gb_console_get_register_sp(gb_console_t *console)
+{
+    return gb_cpu_get_sp(console->cpu);
+}
+
+void gb_console_set_log_cb(gb_console_t *console, gb_log_fn_t fn, void *data)
+{
+    gb_cpu_set_log_cb(console->cpu, fn, data);
+}

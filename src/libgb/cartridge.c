@@ -17,6 +17,7 @@ static const size_t GB_CARTRIDGE_PAGE_SIZE = 0x4000; /* 16384 */
 typedef struct gb_cartridge_t
 {
     FILE *fh;
+    const char *filename;
     const char *err;
 } gb_cartridge_t;
 
@@ -68,6 +69,11 @@ bool gb_cartridge_load(gb_console_t *console, const char *path)
 {
     console->cartridge = calloc(sizeof *console->cartridge, 1);
 
+    char *pathcpy = calloc(1, strlen(path));
+    strcpy(pathcpy, path);
+
+    console->cartridge->filename = pathcpy;
+
     errno = 0;
     console->cartridge->fh = fopen(path, "r");
     if (!console->cartridge->fh)
@@ -88,4 +94,9 @@ bool gb_cartridge_load(gb_console_t *console, const char *path)
     }
 
     return true;
+}
+
+const char *gb_cartridge_filename(gb_console_t *console)
+{
+    return console->cartridge->filename;
 }

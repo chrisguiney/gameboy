@@ -113,8 +113,15 @@ typedef struct gb_cpu_t
     const gb_cpu_instruction_t instruction_set[256];    /* expected to have 256 entries */
     const gb_cpu_instruction_t cb_instruction_set[256]; /* expected to have 256 entries */
     gb_memory_t *memory;                                /* external memory */
-    gb_ppu_t *ppu;                                   /* pixel processing unit */
-    const char *err;                                    /* any error state */
+    gb_ppu_t *ppu;                                      /* pixel processing unit */
+
+    /*
+     * application related fields
+     */
+
+    gb_log_fn_t log; /* logging callback */
+    void *log_ctx;   /* logging context */
+    const char *err; /* any error state */
 } gb_cpu_t;
 
 /*
@@ -224,10 +231,10 @@ static void gb_cpu_set_addr(gb_cpu_t *cpu, uint16_t addr, uint8_t value)
  */
 
 /* @formatter:off */
-static uint16_t gb_cpu_get_reg_af(gb_cpu_t *cpu)             { return cpu->registers.AF.value; }
-static uint16_t gb_cpu_get_reg_bc(gb_cpu_t *cpu)             { return cpu->registers.BC.value; }
-static uint16_t gb_cpu_get_reg_de(gb_cpu_t *cpu)             { return cpu->registers.DE.value; }
-static uint16_t gb_cpu_get_reg_hl(gb_cpu_t *cpu)             { return cpu->registers.HL.value; }
+uint16_t gb_cpu_get_reg_af(gb_cpu_t *cpu)             { return cpu->registers.AF.value; }
+uint16_t gb_cpu_get_reg_bc(gb_cpu_t *cpu)             { return cpu->registers.BC.value; }
+uint16_t gb_cpu_get_reg_de(gb_cpu_t *cpu)             { return cpu->registers.DE.value; }
+uint16_t gb_cpu_get_reg_hl(gb_cpu_t *cpu)             { return cpu->registers.HL.value; }
 
 static void gb_cpu_set_reg_af(gb_cpu_t *cpu, uint16_t value) {
     cpu->registers.AF.value = value;
@@ -262,7 +269,7 @@ static uint16_t gb_cpu_get_and_dec_reg_hl(gb_cpu_t *cpu)     { return cpu->regis
 /*
  * get the current program counter
  */
-static uint16_t gb_cpu_get_pc(gb_cpu_t *cpu)
+uint16_t gb_cpu_get_pc(gb_cpu_t *cpu)
 {
     return cpu->registers.PC.value;
 }
@@ -272,7 +279,7 @@ static void gb_cpu_set_pc(gb_cpu_t *cpu, uint16_t pc)
     cpu->registers.PC.value = pc;
 }
 
-static uint16_t gb_cpu_get_sp(gb_cpu_t *cpu)
+uint16_t gb_cpu_get_sp(gb_cpu_t *cpu)
 {
     return cpu->registers.SP.value;
 }
@@ -430,9 +437,9 @@ static uint16_t gb_cpu_op_sub16(gb_cpu_t *cpu, uint16_t rand, uint16_t dec)
     return result & 0xFFFFu;
 }
 
-static uint8_t gb_cpu_op_sbc8(gb_cpu_t* cpu, uint8_t rand, uint8_t dec)
+static uint8_t gb_cpu_op_sbc8(gb_cpu_t *cpu, uint8_t rand, uint8_t dec)
 {
-    return gb_cpu_op_sub8(cpu,  rand,  dec - (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY) & 0x1u));
+    return gb_cpu_op_sub8(cpu, rand, dec - (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY) & 0x1u));
 }
 
 static void gb_cpu_op_sbc_a_a(gb_cpu_t *cpu)
@@ -775,17 +782,17 @@ static void gb_cpu_op_inc_sp(gb_cpu_t *cpu)
 
 static void gb_cpu_op_inc_bc(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_bc(cpu, gb_cpu_get_reg_bc(cpu)+ 1);
+    gb_cpu_set_reg_bc(cpu, gb_cpu_get_reg_bc(cpu) + 1);
 };
 
 static void gb_cpu_op_inc_de(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_de(cpu, gb_cpu_get_reg_de(cpu)+1);
+    gb_cpu_set_reg_de(cpu, gb_cpu_get_reg_de(cpu) + 1);
 }
 
 static void gb_cpu_op_inc_hl(gb_cpu_t *cpu)
 {
-    gb_cpu_set_reg_hl(cpu, gb_cpu_get_reg_hl(cpu)+1);
+    gb_cpu_set_reg_hl(cpu, gb_cpu_get_reg_hl(cpu) + 1);
 }
 
 static uint8_t gb_cpu_op_inc8(gb_cpu_t *cpu, uint8_t rand)
@@ -1111,7 +1118,7 @@ static void gb_cpu_op_rrc_a(gb_cpu_t *cpu)
     /* @formatter:on */
 
     /* rotate one to the right, flip the 7th bit if necessary, store in A */
-    uint8_t  result = ((uint8_t) (low << 7u) | (uint8_t) (value >> 1u));
+    uint8_t result = ((uint8_t) (low << 7u) | (uint8_t) (value >> 1u));
     gb_cpu_set_reg_a(cpu, result);
 
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, low);
@@ -1174,7 +1181,7 @@ static void gb_cpu_op_srl_b(gb_cpu_t *cpu)
 /*
  * Swap Operations
  */
-static uint8_t gb_cpu_op_swap8(gb_cpu_t* cpu, uint8_t rand)
+static uint8_t gb_cpu_op_swap8(gb_cpu_t *cpu, uint8_t rand)
 {
     uint8_t upper = (rand << 4u);
     uint8_t lower = (rand >> 4u);
@@ -1188,7 +1195,7 @@ static uint8_t gb_cpu_op_swap8(gb_cpu_t* cpu, uint8_t rand)
     return result;
 }
 
-static void gb_cpu_op_swap_a(gb_cpu_t* cpu)
+static void gb_cpu_op_swap_a(gb_cpu_t *cpu)
 {
     gb_cpu_set_reg_a(cpu, gb_cpu_op_swap8(cpu, gb_cpu_get_reg_a(cpu)));
 }
@@ -1406,7 +1413,7 @@ static void gb_cpu_op_ret_c(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ret_nc(gb_cpu_t *cpu)
 {
-    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
     {
         gb_cpu_ret(cpu);
     }
@@ -1414,7 +1421,7 @@ static void gb_cpu_op_ret_nc(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ret_z(gb_cpu_t *cpu)
 {
-    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_ret(cpu);
     }
@@ -1454,31 +1461,32 @@ uint16_t gb_cpu_daa(uint8_t input, bool sub, bool half, bool carry, bool *set_ca
 {
     uint16_t value = input;
 
-    if(sub) {
-        if(carry)
+    if (sub)
+    {
+        if (carry)
         {
             value -= 0x60u;
             *set_carry = true;
         }
 
-        if(half)
+        if (half)
         {
             value = (value - 0x6u) & 0xFFu;
         }
-    }
-    else {
-        if(carry || value > 0x99u)
+    } else
+    {
+        if (carry || value > 0x99u)
         {
             value += 0x60u;
             *set_carry = true;
         }
-        if(half || (value & 0x0Fu) > 0x09u)
+        if (half || (value & 0x0Fu) > 0x09u)
         {
             value += 0x6u;
         }
     }
 
-    if((value & 0x100u) == 0x100)
+    if ((value & 0x100u) == 0x100)
         *set_carry = true;
 
     return value & 0xFFu;
@@ -1486,9 +1494,8 @@ uint16_t gb_cpu_daa(uint8_t input, bool sub, bool half, bool carry, bool *set_ca
 
 static void gb_cpu_op_daa(gb_cpu_t *cpu)
 {
-    bool sub = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N),
-           h = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H),
-           c = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY);
+    bool sub = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N), h = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H), c = gb_cpu_flag_isset(
+        cpu, GB_CPU_FLAG_CY);
 
     bool set_carry = false;
     uint16_t value = gb_cpu_daa(gb_cpu_get_reg_a(cpu), sub, h, c, &set_carry);
@@ -1556,11 +1563,12 @@ static void gb_cpu_reset(gb_cpu_t *cpu)
      *   HL=$014D
      *   Stack Pointer=$FFFE
      */
-    cpu->registers.AF.value = 0x01B0;
-    cpu->registers.BC.value = 0x0013;
-    cpu->registers.DE.value = 0x00D8;
-    cpu->registers.HL.value = 0x014D;
-    cpu->registers.SP.value = 0xFFFE;
+    gb_cpu_set_reg_af(cpu, 0x01B0);
+    gb_cpu_set_reg_bc(cpu, 0x0013);
+    gb_cpu_set_reg_de(cpu, 0x00D8);
+    gb_cpu_set_reg_hl(cpu, 0x014D);
+    gb_cpu_set_sp(cpu, 0xFFFE);
+    gb_cpu_set_pc(cpu, GB_CPU_START_ADDR);
 
     /*
      *   [$FF05] = $00   ; TIMA
@@ -1724,6 +1732,57 @@ void gb_cpu_set_interrupt_handler(gb_cpu_t *cpu, gb_cpu_interrupt_t intr, gb_cpu
     cpu->interrupt_handlers[intr] = hnd;
 }
 
+static void gb_cpu_log_instr(gb_cpu_t *cpu, const gb_cpu_instruction_t *instr, uint16_t pc)
+{
+    if(!cpu->log)
+        return;
+
+    /* run the next instruction */
+    const char *msg = "executing instruction @ 0x%04X: 0x%04X 0x%02X 0x%02X: %20s; " /* pc, instruction & args */
+                      "sp: 0x%04X; a: 0x%02X f: 0x%02X b: 0x%02X c: 0x%02X d: 0x%02X e: 0x%02X l: 0x%02X " /* SP & 8 bit registers */
+                      "af: 0x%04X bc: 0x%04X de: 0x%04X hl: 0x%04X " /* 16 bit registers */
+                      "z: %x n: %x h: %x c: %x\n"; /* flags */
+    uint8_t args[2] = {0, 0};
+    switch (instr->width)
+    {
+        case 1:
+            break;
+        case 2:
+            args[0] = gb_cpu_args_peek(cpu, 0);
+            break;
+        case 3:
+            args[0] = gb_cpu_args_peek(cpu, 0);
+            args[1] = gb_cpu_args_peek(cpu, 1);
+            break;
+        default:
+            gb_cpu_abort(cpu, "instruction has invalid width");
+            break;
+    }
+
+    /* @formatter:off */
+    char *buffer = alloca(strlen(msg) * 3); /* nice safe buffer size */
+    snprintf(buffer, (strlen(msg) * 3) - 1, msg, pc, instr->op.code, args[0], args[1], instr->disasm,
+            gb_cpu_get_sp(cpu),
+            gb_cpu_get_reg_a(cpu),
+            gb_cpu_get_reg_af(cpu) & 0x00FFu,
+            gb_cpu_get_reg_b(cpu),
+            gb_cpu_get_reg_c(cpu),
+            gb_cpu_get_reg_d(cpu),
+            gb_cpu_get_reg_e(cpu),
+            gb_cpu_get_reg_l(cpu),
+            gb_cpu_get_reg_af(cpu),
+            gb_cpu_get_reg_bc(cpu),
+            gb_cpu_get_reg_de(cpu),
+            gb_cpu_get_reg_hl(cpu),
+            gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF),
+            gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N),
+            gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H),
+            gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY));
+    /* @formatter:on */
+
+    cpu->log(cpu->log_ctx, buffer);
+}
+
 void gb_cpu_handle_interrupts(gb_cpu_t *cpu)
 {
     for (uint8_t i = 0; i < 8; i++)
@@ -1757,48 +1816,8 @@ void gb_cpu_step(gb_cpu_t *cpu)
         return;
     }
 
-    /* run the next instruction */
-    const char *msg = "executing instruction @ 0x%04X: 0x%04X 0x%02X 0x%02X: %20s; " /* pc, instruction & args */
-                      "sp: 0x%04X; a: 0x%02X f: 0x%02X b: 0x%02X c: 0x%02X d: 0x%02X e: 0x%02X l: 0x%02X " /* SP & 8 bit registers */
-                      "af: 0x%04X bc: 0x%04X de: 0x%04X hl: 0x%04X " /* 16 bit registers */
-                      "z: %x n: %x h: %x c: %x\n"; /* flags */
-    uint8_t args[2] = {0, 0};
-    switch (instr->width)
-    {
-        case 1: break;
-        case 2:
-            args[0] = gb_cpu_args_peek(cpu, 0);
-            break;
-        case 3:
-            args[0] = gb_cpu_args_peek(cpu, 0);
-            args[1] = gb_cpu_args_peek(cpu, 1);
-            break;
-        default:
-            gb_cpu_abort(cpu, "instruction has invalid width");
-            break;
-    }
+    gb_cpu_log_instr(cpu, instr, pc);
 
-    /* @formatter:off */
-    fprintf(stderr, msg, pc, instr->op.code, args[0], args[1], instr->disasm,
-        gb_cpu_get_sp(cpu),
-        gb_cpu_get_reg_a(cpu),
-        gb_cpu_get_reg_af(cpu) & 0x00FFu,
-        gb_cpu_get_reg_b(cpu),
-        gb_cpu_get_reg_c(cpu),
-        gb_cpu_get_reg_d(cpu),
-        gb_cpu_get_reg_e(cpu),
-        gb_cpu_get_reg_l(cpu),
-        gb_cpu_get_reg_af(cpu),
-        gb_cpu_get_reg_bc(cpu),
-        gb_cpu_get_reg_de(cpu),
-        gb_cpu_get_reg_hl(cpu),
-        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF),
-        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N),
-        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H),
-        gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY));
-    /* @formatter:on */
-
-    // fflush(stdout);
     instr->exec(cpu);
 }
 
@@ -1829,9 +1848,9 @@ gb_cpu_t *gb_cpu_new(gb_memory_t *memory, gb_ppu_t *ppu)
     /* install ppu */
     cpu->ppu = ppu;
 
+    /* ensure everything's in the proper start state */
+    gb_cpu_reset(cpu);
 
-    /* set up the program counter register to start at the correct address */
-    gb_cpu_set_pc(cpu, GB_CPU_START_ADDR);
 
     return cpu;
 }
@@ -1839,6 +1858,12 @@ gb_cpu_t *gb_cpu_new(gb_memory_t *memory, gb_ppu_t *ppu)
 const char *gb_cpu_strerr(gb_cpu_t *cpu)
 {
     return cpu->err;
+}
+
+void gb_cpu_set_log_cb(gb_cpu_t *cpu, gb_log_fn_t cb, void *data)
+{
+    cpu->log = cb;
+    cpu->log_ctx = data;
 }
 
 /* @formatter:off */

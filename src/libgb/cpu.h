@@ -38,6 +38,17 @@ uint8_t gb_cpu_bit_set_cond(uint8_t x, uint8_t n, bool v);
 uint8_t gb_cpu_bit_set(uint8_t x, uint8_t n);
 uint8_t gb_cpu_bit_clr(uint8_t x, uint8_t n);
 
+/*
+ * Read only register accessors
+ */
+uint16_t gb_cpu_get_reg_af(gb_cpu_t *cpu);
+uint16_t gb_cpu_get_reg_bc(gb_cpu_t *cpu);
+uint16_t gb_cpu_get_reg_de(gb_cpu_t *cpu);
+uint16_t gb_cpu_get_reg_hl(gb_cpu_t *cpu);
+
+uint16_t gb_cpu_get_pc(gb_cpu_t *cpu);
+uint16_t gb_cpu_get_sp(gb_cpu_t *cpu);
+
 uint16_t gb_cpu_daa(uint8_t input, bool sub, bool half, bool carry, bool *set_carry);
 
 void gb_cpu_step(gb_cpu_t *cpu);
@@ -47,6 +58,7 @@ gb_cpu_t *gb_cpu_new(gb_memory_t *memory, gb_ppu_t *ppu);
 
 const char *gb_cpu_strerr(gb_cpu_t *cpu);
 
+void gb_cpu_set_log_cb(gb_cpu_t *cpu, gb_log_fn_t cb, void *data);
 
 #ifdef __cplusplus
 };

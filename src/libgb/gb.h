@@ -12,6 +12,7 @@ extern "C" {
 #define GB_ERROR_BUFFER_SIZE 256
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct gb_memory_t;
 struct gb_ppu_t;
@@ -40,6 +41,18 @@ bool gb_console_err(gb_console_t *console);
 gb_console_t *gb_console_new(const char *cartridge_path);
 
 void gb_console_run(gb_console_t *console);
+void gb_console_step(gb_console_t *console);
+
+uint16_t gb_console_get_register_af(gb_console_t *console);
+uint16_t gb_console_get_register_bc(gb_console_t *console);
+uint16_t gb_console_get_register_de(gb_console_t *console);
+uint16_t gb_console_get_register_hl(gb_console_t *console);
+uint16_t gb_console_get_register_pc(gb_console_t *console);
+uint16_t gb_console_get_register_sp(gb_console_t *console);
+
+typedef void (*gb_log_fn_t)(void *data, const char* msg);
+
+void gb_console_set_log_cb(gb_console_t *console, gb_log_fn_t cb, void *data);
 
 #ifdef __cplusplus
 };
