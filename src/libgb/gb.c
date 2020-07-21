@@ -7,8 +7,11 @@
 #include "cpu.h"
 #include "cartridge.h"
 #include "ppu.h"
+#include "bus.h"
+#include "serial.h"
 
 #include <string.h>
+#include <setjmp.h>
 
 static __attribute__((unused)) void gb_console_set_errno(gb_console_t *console, int no)
 {
@@ -55,24 +58,36 @@ gb_console_t *gb_console_new(const char *cartridge_path)
 {
     gb_console_t *console = calloc(1, sizeof *console);
     console->memory       = gb_memory_new();
-    console->ppu          = gb_ppu_new();
-    console->cpu          = gb_cpu_new(console->memory, console->ppu);
+    console->bus          = gb_bus_new(console->memory);
+    console->cpu          = gb_cpu_new(console->bus);
+    console->ppu          = gb_ppu_new(console->bus);
 
     gb_cartridge_load(console, cartridge_path);
 
     return console;
 }
 
+
 void gb_console_run(gb_console_t *console)
 {
-    gb_cpu_run(console->cpu);
+    while(true)
+    {
+        gb_cpu_step(console->cpu);
+    }
 }
 
 void gb_console_step(gb_console_t *console)
 {
     gb_cpu_step(console->cpu);
-    gb_ppu_run(console->ppu);
 }
+
+
+
+void gb_console_connect_serial(gb_console_t *console, void *ctx, gb_serial_read_fn_t read, gb_serial_write_fn_t write)
+{
+    console->serial = gb_serial_new(console->bus, ctx, read, write);
+}
+
 
 uint16_t gb_console_get_register_af(gb_console_t *console)
 {

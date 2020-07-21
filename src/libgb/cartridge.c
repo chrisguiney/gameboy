@@ -69,7 +69,7 @@ bool gb_cartridge_load(gb_console_t *console, const char *path)
 {
     console->cartridge = calloc(sizeof *console->cartridge, 1);
 
-    char *pathcpy = calloc(1, strlen(path));
+    char *pathcpy = calloc(1, strlen(path) + 1);
     strcpy(pathcpy, path);
 
     console->cartridge->filename = pathcpy;

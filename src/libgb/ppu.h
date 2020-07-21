@@ -11,9 +11,9 @@
 extern "C" {
 #endif
 
-void gb_ppu_run(gb_ppu_t *ppu);
+void gb_ppu_step(gb_ppu_t *ppu);
 
-gb_ppu_t *gb_ppu_new();
+gb_ppu_t *gb_ppu_new(gb_bus_t* bus);
 
 #ifdef __cplusplus
 };

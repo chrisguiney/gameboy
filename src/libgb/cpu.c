@@ -1,6 +1,8 @@
 #include "cpu.h"
 #include "memory.h"
-#include "ppu.h"
+
+#include "bus.h"
+#include "bits.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -30,7 +32,29 @@ typedef struct
 const gb_cpu_instruction_t instructions[256];
 const gb_cpu_instruction_t cb_instructions[256];
 
+
+typedef enum gb_cpu_interrupt_t {
+    GB_CPU_INTERRUPT_VBLANK   = 0x0,
+    GB_CPU_INTERRUPT_LCD_STAT = 0x1,
+    GB_CPU_INTERRUPT_TIMER    = 0x2,
+    GB_CPU_INTERRUPT_SERIAL   = 0x3,
+    GB_CPU_INTERRUPT_JOYPAD   = 0x4,
+    GB_CPU_INTERRUPT_COUNT    = 0x5,
+} gb_cpu_interrupt_t;
+
+/*
+ * Known addresses
+ */
+
+/* Initial location of the PC - this is after any boot rom is executed */
 const uint16_t GB_CPU_START_ADDR = 0x0100;
+
+
+/* location of the byte used as the interrupt enable (IE) register */
+static const uint16_t GB_CPU_INTERRUPT_ENALBE_ADDR = 0xFFFFu;
+
+/* location of the byte used as the interrupt request flag (IR) */
+static const uint16_t GB_CPU_INTERRUPT_FLAG_ADDR = 0xFF0Fu;
 
 /*
  * zero fill:
@@ -64,6 +88,15 @@ static const gb_cpu_flag_t GB_CPU_FLAG_H = 5u;  /* half-carry */
 static const gb_cpu_flag_t GB_CPU_FLAG_CY = 4u; /* carry      */
 
 static const gb_cpu_flag_t GB_CPU_FLAG_NONE = 0u;
+
+static const uint16_t GB_CPU_INTERRUPT_VECTORS[] = {
+    0x0040u /* V Blank */,
+    0x0048u /* LCD STAT */,
+    0x0050u /* Timer */,
+    0x0058u /* Serial */,
+    0x0060u /* Joypad */,
+    0x0000u /* count */,
+};
 
 /*
  * gb_cpu_register_t describes a general purpose 16 bit register
@@ -106,19 +139,20 @@ typedef struct gb_cpu_t
 
         gp_cpu_sp_t SP;
         gp_cpu_pc_t PC;
+
+        bool ime; /* interrupt master enable register */
     } registers;
 
-    gb_cpu_interrupt_handler_t interrupt_handlers[GB_CPU_INTERRUPT_COUNT];
+    uint64_t counter; /* instruction counter - increments once per instruction */
 
     const gb_cpu_instruction_t instruction_set[256];    /* expected to have 256 entries */
     const gb_cpu_instruction_t cb_instruction_set[256]; /* expected to have 256 entries */
-    gb_memory_t *memory;                                /* external memory */
-    gb_ppu_t *ppu;                                      /* pixel processing unit */
+
+    gb_bus_t *bus;
 
     /*
      * application related fields
      */
-
     gb_log_fn_t log; /* logging callback */
     void *log_ctx;   /* logging context */
     const char *err; /* any error state */
@@ -136,44 +170,13 @@ static void gb_cpu_abort(gb_cpu_t *cpu, const char *msg)
  * bit helpers
  */
 
-/*
- * gb_cpu_bit_isset tests if bit number N is set in byte X
- */
-bool gb_cpu_bit_isset(uint8_t x, uint8_t n)
-{
-    assert(n < 8);
-    return x & (1u << n);
-}
-
-/*
- * gb_cpu_bit_set_cond will set bit n if v is 1
- */
-uint8_t gb_cpu_bit_set_cond(uint8_t x, uint8_t n, bool cond)
-{
-    return cond ? gb_cpu_bit_set(x, n) : gb_cpu_bit_clr(x, n);
-}
-
-/*
- * gb_cpu_bit_set returns byte X with bit N set to 1
- */
-uint8_t gb_cpu_bit_set(uint8_t x, uint8_t n)
-{
-    assert(n < 8);
-    return x | 1u << n;
-}
-
-uint8_t gb_cpu_bit_clr(uint8_t x, uint8_t n)
-{
-    assert(n < 8);
-    return x & ~(1u << n);
-}
 
 /*
  * Flag controls
  */
 static void gb_cpu_flag_set(gb_cpu_t *cpu, gb_cpu_flag_t flag)
 {
-    cpu->registers.AF.low = gb_cpu_bit_set(cpu->registers.AF.low, flag) & 0xF0u;
+    cpu->registers.AF.low = gb_bit_set(cpu->registers.AF.low, flag) & 0xF0u;
 }
 
 static void gb_cpu_flag_clr(gb_cpu_t *cpu, gb_cpu_flag_t flag)
@@ -189,7 +192,7 @@ static void gb_cpu_flag_set_cond(gb_cpu_t *cpu, gb_cpu_flag_t flag, bool cond)
 
 static bool gb_cpu_flag_isset(gb_cpu_t *cpu, gb_cpu_flag_t flag)
 {
-    return gb_cpu_bit_isset(cpu->registers.AF.low, flag);
+    return gb_bit_isset(cpu->registers.AF.low, flag);
 }
 
 static void gb_cpu_flag_flip(gb_cpu_t *cpu, gb_cpu_flag_t flag)
@@ -202,28 +205,15 @@ static void gb_cpu_flag_flip(gb_cpu_t *cpu, gb_cpu_flag_t flag)
  */
 static uint8_t gb_cpu_get_addr(gb_cpu_t *cpu, uint16_t addr)
 {
-    return cpu->memory->address_space[addr];
+    uint8_t value = gb_bus_read(cpu->bus, addr);
+    gb_bus_step(cpu->bus);
+    return value;
 }
 
 static void gb_cpu_set_addr(gb_cpu_t *cpu, uint16_t addr, uint8_t value)
 {
-    if (addr == 0xFF02)
-    {
-        char msg[2] = {cpu->memory->address_space[0xFF01], 0};
-        fprintf(stderr, "serial write: %s\n", msg);
-    }
-
-    /* todo: move to an MMU */
-    uint8_t *absaddr = &(cpu->memory->address_space[addr]);
-    uint8_t *romstart = &(cpu->memory->cartridge_header[0]);
-    uint8_t *romend = &(cpu->memory->character_ram[0]);
-    if (absaddr >= romstart && absaddr < romend)
-    {
-        gb_cpu_abort(cpu, "invalid write");
-        return;
-    }
-
-    cpu->memory->address_space[addr] = value;
+    gb_bus_write(cpu->bus, addr, value);
+    gb_bus_step(cpu->bus);
 }
 
 /*
@@ -261,8 +251,19 @@ static void gb_cpu_set_reg_e(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.DE
 static void gb_cpu_set_reg_h(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.HL.high = value; }
 static void gb_cpu_set_reg_l(gb_cpu_t *cpu, uint8_t value)   { cpu->registers.HL.low  = value; }
 
-static uint16_t gb_cpu_get_and_inc_reg_hl(gb_cpu_t *cpu)     { return cpu->registers.HL.value++; }
-static uint16_t gb_cpu_get_and_dec_reg_hl(gb_cpu_t *cpu)     { return cpu->registers.HL.value--; }
+static uint16_t gb_cpu_geti_reg_hl(gb_cpu_t *cpu)     { return cpu->registers.HL.value++; }
+static uint16_t gb_cpu_getd_reg_hl(gb_cpu_t *cpu)     { return cpu->registers.HL.value--; }
+
+static bool gb_cpu_get_reg_ime(gb_cpu_t *cpu)
+{
+    return cpu->registers.ime;
+}
+
+static void gb_cpu_set_reg_ime(gb_cpu_t *cpu, bool value)
+{
+    cpu->registers.ime = value;
+}
+
 
 /* @formatter:on */
 
@@ -732,7 +733,7 @@ static void gb_cpu_op_ld_a_bc(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ld_hl_inc_a(gb_cpu_t *cpu)
 {
-    gb_cpu_set_addr(cpu, gb_cpu_get_and_inc_reg_hl(cpu), gb_cpu_get_reg_a(cpu));
+    gb_cpu_set_addr(cpu, gb_cpu_geti_reg_hl(cpu), gb_cpu_get_reg_a(cpu));
 }
 
 static void gb_cpu_op_ld_hl_d8(gb_cpu_t *cpu)
@@ -746,7 +747,7 @@ static void gb_cpu_op_ld_a_hl_inc(gb_cpu_t *cpu)
      * for some reason, this this instruction doesn't seem to set the Z or CY flags
      * so instead of using gb_cpu_op_add8, just increment directly
      */
-    gb_cpu_set_reg_a(cpu, gb_cpu_get_addr(cpu, gb_cpu_get_and_inc_reg_hl(cpu)));
+    gb_cpu_set_reg_a(cpu, gb_cpu_get_addr(cpu, gb_cpu_geti_reg_hl(cpu)));
 }
 
 static void gb_cpu_op_ld_hl_dec_a(gb_cpu_t *cpu)
@@ -755,7 +756,7 @@ static void gb_cpu_op_ld_hl_dec_a(gb_cpu_t *cpu)
      * for some reason, this this instruction doesn't seem to set the Z or CY flags
      * so instead of using gb_cpu_op_dec8, just decrement directly
      */
-    gb_cpu_set_reg_a(cpu, gb_cpu_get_addr(cpu, gb_cpu_get_and_dec_reg_hl(cpu)));
+    gb_cpu_set_reg_a(cpu, gb_cpu_get_addr(cpu, gb_cpu_getd_reg_hl(cpu)));
 }
 
 static void gb_cpu_op_ld_a8_a(gb_cpu_t *cpu)
@@ -1131,7 +1132,7 @@ static uint8_t gb_cpu_op_rr8(gb_cpu_t *cpu, uint8_t rand)
 {
     bool cy = (rand & 1u) == 1u; /* set carry if the 0th bit, which is getting rotated out, is set */
     rand >>= 1u;
-    rand = gb_cpu_bit_set_cond(rand, 7, gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY));
+    rand = gb_bit_set_cond(rand, 7, gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY));
     gb_cpu_flag_set_cond(cpu, GB_CPU_FLAG_CY, cy);
     gb_cpu_flag_clr(cpu, GB_CPU_FLAG_ZF); /* note: surprisingly, RR clears the ZF flag */
     gb_cpu_flag_clr(cpu, GB_CPU_FLAG_N);
@@ -1251,7 +1252,7 @@ static void gb_cpu_op_pop_bc(gb_cpu_t *cpu)
 static void gb_cpu_op_jp_nz_a16(gb_cpu_t *cpu)
 {
     uint16_t addr = gb_cpu_args_take_uint16(cpu);
-    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_set_pc(cpu, addr);
     }
@@ -1270,7 +1271,7 @@ static void gb_cpu_op_jr_s8(gb_cpu_t *cpu)
 static void gb_cpu_op_jr_z_s8(gb_cpu_t *cpu)
 {
     int8_t relative = gb_cpu_args_take_int8(cpu);
-    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + relative);
     }
@@ -1279,7 +1280,7 @@ static void gb_cpu_op_jr_z_s8(gb_cpu_t *cpu)
 static void gb_cpu_op_jr_nz_s8(gb_cpu_t *cpu)
 {
     int8_t relative = gb_cpu_args_take_int8(cpu);
-    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + relative);
     }
@@ -1288,7 +1289,7 @@ static void gb_cpu_op_jr_nz_s8(gb_cpu_t *cpu)
 static void gb_cpu_op_jr_nc_s8(gb_cpu_t *cpu)
 {
     int8_t relative = gb_cpu_args_take_int8(cpu);
-    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
     {
         gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + relative);
     }
@@ -1297,7 +1298,7 @@ static void gb_cpu_op_jr_nc_s8(gb_cpu_t *cpu)
 static void gb_cpu_op_jr_c_s8(gb_cpu_t *cpu)
 {
     int8_t relative = gb_cpu_args_take_int8(cpu);
-    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
     {
         gb_cpu_set_pc(cpu, gb_cpu_get_pc(cpu) + relative);
     }
@@ -1391,7 +1392,7 @@ static void gb_cpu_op_call_a16(gb_cpu_t *cpu)
 static void gb_cpu_op_call_nz_a16(gb_cpu_t *cpu)
 {
     uint16_t location = gb_cpu_args_take_uint16(cpu);
-    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_call(cpu, location);
     }
@@ -1405,7 +1406,7 @@ static void gb_cpu_op_ret(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ret_c(gb_cpu_t *cpu)
 {
-    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
     {
         gb_cpu_ret(cpu);
     }
@@ -1413,7 +1414,7 @@ static void gb_cpu_op_ret_c(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ret_nc(gb_cpu_t *cpu)
 {
-    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY))
     {
         gb_cpu_ret(cpu);
     }
@@ -1421,7 +1422,7 @@ static void gb_cpu_op_ret_nc(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ret_z(gb_cpu_t *cpu)
 {
-    if (gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if(gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_ret(cpu);
     }
@@ -1429,7 +1430,7 @@ static void gb_cpu_op_ret_z(gb_cpu_t *cpu)
 
 static void gb_cpu_op_ret_nz(gb_cpu_t *cpu)
 {
-    if (!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
+    if(!gb_cpu_flag_isset(cpu, GB_CPU_FLAG_ZF))
     {
         gb_cpu_ret(cpu);
     }
@@ -1461,41 +1462,45 @@ uint16_t gb_cpu_daa(uint8_t input, bool sub, bool half, bool carry, bool *set_ca
 {
     uint16_t value = input;
 
-    if (sub)
+    if(sub)
     {
-        if (carry)
+        if(carry)
         {
             value -= 0x60u;
             *set_carry = true;
         }
 
-        if (half)
+        if(half)
         {
             value = (value - 0x6u) & 0xFFu;
         }
-    } else
+    }
+    else
     {
-        if (carry || value > 0x99u)
+        if(carry || value > 0x99u)
         {
             value += 0x60u;
             *set_carry = true;
         }
-        if (half || (value & 0x0Fu) > 0x09u)
+        if(half || (value & 0x0Fu) > 0x09u)
         {
             value += 0x6u;
         }
     }
 
-    if ((value & 0x100u) == 0x100)
+    if((value & 0x100u) == 0x100)
+    {
         *set_carry = true;
+    }
 
     return value & 0xFFu;
 }
 
 static void gb_cpu_op_daa(gb_cpu_t *cpu)
 {
-    bool sub = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N), h = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H), c = gb_cpu_flag_isset(
-        cpu, GB_CPU_FLAG_CY);
+    bool sub = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_N),
+        h = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_H),
+        c = gb_cpu_flag_isset(cpu, GB_CPU_FLAG_CY);
 
     bool set_carry = false;
     uint16_t value = gb_cpu_daa(gb_cpu_get_reg_a(cpu), sub, h, c, &set_carry);
@@ -1513,7 +1518,7 @@ static void gb_cpu_op_daa(gb_cpu_t *cpu)
  */
 static void gb_cpu_op_di(gb_cpu_t *cpu)
 {
-    cpu->memory->interrupt_enable_flag = 0x0;
+    gb_cpu_set_reg_ime(cpu, false);
 }
 
 static void gb_cpu_op_stop(gb_cpu_t *cpu)
@@ -1526,15 +1531,6 @@ static void gb_cpu_op_cb(gb_cpu_t *cpu)
     gb_cpu_abort(cpu, "should not execute instruction 0xCB directly");
 }
 
-static bool gb_cpu_halted(gb_cpu_t *cpu)
-{
-    if (gb_cpu_aborted(cpu))
-        return true;
-
-    return false;
-    //return gb_cpu_get_pc(cpu) == GB_CPU_START_ADDR;
-}
-
 static const gb_cpu_instruction_t *gb_cpu_next_instr(gb_cpu_t *cpu)
 {
     uint16_t pc = gb_cpu_get_and_inc_pc(cpu);
@@ -1543,7 +1539,7 @@ static const gb_cpu_instruction_t *gb_cpu_next_instr(gb_cpu_t *cpu)
     const gb_cpu_instruction_t *instr = &cpu->instruction_set[code];
     assert(instr->op.code == code);
 
-    if (code == 0xCBu)
+    if(code == 0xCBu)
     {
         code = gb_cpu_args_take_uint8(cpu);
         instr = &cpu->cb_instruction_set[code];
@@ -1573,177 +1569,173 @@ static void gb_cpu_reset(gb_cpu_t *cpu)
     /*
      *   [$FF05] = $00   ; TIMA
      */
-    cpu->memory->address_space[0xFF05] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF05, 0x00);
 
     /*
      *   [$FF06] = $00   ; TMA
      */
-    cpu->memory->address_space[0xFF06] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF06, 0x00);
 
     /*
      *   [$FF07] = $00   ; TAC
      */
-    cpu->memory->address_space[0xFF07] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF07, 0x00);
 
     /*
      *   [$FF10] = $80   ; NR10
      */
-    cpu->memory->address_space[0xFF10] = 0x80;
+    gb_cpu_set_addr(cpu, 0xFF10, 0x80);
 
     /*
      *   [$FF11] = $BF   ; NR11
      */
-    cpu->memory->address_space[0xFF11] = 0xBF;
+    gb_cpu_set_addr(cpu, 0xFF11, 0xBF);
 
     /*
      *   [$FF12] = $F3   ; NR12
      */
-    cpu->memory->address_space[0xFF] = 0xF3;
+    gb_cpu_set_addr(cpu, 0xFF12, 0xF3);
 
     /*
      *   [$FF14] = $BF   ; NR14
      */
-    cpu->memory->address_space[0xFF14] = 0xBF;
+    gb_cpu_set_addr(cpu, 0xFF14, 0xBF);
 
     /*
      *   [$FF16] = $3F   ; NR21
      */
-    cpu->memory->address_space[0xFF16] = 0x3F;
+    gb_cpu_set_addr(cpu, 0xFF16, 0x3F);
 
     /*
      *   [$FF17] = $00   ; NR22
      */
-    cpu->memory->address_space[0xFF17] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF17, 0x00);
 
     /*
      *   [$FF19] = $BF   ; NR24
      */
-    cpu->memory->address_space[0xFF19] = 0xBF;
+    gb_cpu_set_addr(cpu, 0xFF19, 0xBF);
 
     /*
      *   [$FF1A] = $7F   ; NR30
      */
-    cpu->memory->address_space[0xFF1A] = 0x7F;
+    gb_cpu_set_addr(cpu, 0xFF1A, 0x7F);
 
     /*
      *   [$FF1B] = $FF   ; NR31
      */
-    cpu->memory->address_space[0xFF1B] = 0xFF;
+    gb_cpu_set_addr(cpu, 0xFF1B, 0xFF);
 
     /*
      *   [$FF1C] = $9F   ; NR32
      */
-    cpu->memory->address_space[0xFF1C] = 0x9F;
+    gb_cpu_set_addr(cpu, 0xFF1C, 0x9F);
 
     /*
      *   [$FF1E] = $BF   ; NR33
      */
-    cpu->memory->address_space[0xFF1E] = 0xBF;
+    gb_cpu_set_addr(cpu, 0xFF1E, 0xBF);
 
     /*
      *   [$FF20] = $FF   ; NR41
      */
-    cpu->memory->address_space[0xFF20] = 0xFF;
+    gb_cpu_set_addr(cpu, 0xFF20, 0xFF);
 
     /*
      *   [$FF21] = $00   ; NR42
      */
-    cpu->memory->address_space[0xFF21] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF21, 0x00);
 
     /*
      *   [$FF22] = $00   ; NR43
      */
-    cpu->memory->address_space[0xFF22] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF22, 0x00);
 
     /*
      *   [$FF23] = $BF   ; NR44
      */
-    cpu->memory->address_space[0xFF23] = 0xBF;
+    gb_cpu_set_addr(cpu, 0xFF23, 0xBF);
 
     /*
      *   [$FF24] = $77   ; NR50
      */
-    cpu->memory->address_space[0xFF24] = 0x77;
+    gb_cpu_set_addr(cpu, 0xFF24, 0x77);
 
     /*
      *   [$FF25] = $F3   ; NR51
      */
-    cpu->memory->address_space[0xFF25] = 0xF3;
+    gb_cpu_set_addr(cpu, 0xFF25, 0xF3);
 
     /*
      *   [$FF26] = $F1-GB, $F0-SGB ; NR52
      */
-    cpu->memory->address_space[0xFF25] = 0xF1;
+    gb_cpu_set_addr(cpu, 0xFF25, 0xF1);
 
     /*
      *   [$FF40] = $91   ; LCDC
      */
-    cpu->memory->address_space[0xFF40] = 0x91;
+    gb_cpu_set_addr(cpu, 0xFF40, 0x91);
 
     /*
      *   [$FF42] = $00   ; SCY
      */
-    cpu->memory->address_space[0xFF42] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF42, 0x00);
 
     /*
      *   [$FF43] = $00   ; SCX
      */
-    cpu->memory->address_space[0xFF43] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF43, 0x00);
 
     /*
      *   [$FF45] = $00   ; LYC
      */
-    cpu->memory->address_space[0xFF45] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF45, 0x00);
 
     /*
      *   [$FF47] = $FC   ; BGP
      */
-    cpu->memory->address_space[0xFF47] = 0xFC;
+    gb_cpu_set_addr(cpu, 0xFF47, 0xFC);
 
     /*
      *   [$FF48] = $FF   ; OBP0
      */
-    cpu->memory->address_space[0xFF48] = 0xFF;
+    gb_cpu_set_addr(cpu, 0xFF48, 0xFF);
 
     /*
      *   [$FF49] = $FF   ; OBP1
      */
-    cpu->memory->address_space[0xFF49] = 0xFF;
+    gb_cpu_set_addr(cpu, 0xFF49, 0xFF);
 
     /*
      *   [$FF4A] = $00   ; WY
      */
-    cpu->memory->address_space[0xFF4A] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF4A, 0x00);
 
     /*
      *   [$FF4B] = $00   ; WX
      */
-    cpu->memory->address_space[0xFF4B] = 0x00;
+    gb_cpu_set_addr(cpu, 0xFF4B, 0x00);
 
     /*
      *   [$FFFF] = $00   ; IE
      */
-    cpu->memory->address_space[0xFFFF] = 0x00;
-}
-
-void gb_cpu_set_interrupt_handler(gb_cpu_t *cpu, gb_cpu_interrupt_t intr, gb_cpu_interrupt_handler_t hnd)
-{
-    assert(intr < GB_CPU_INTERRUPT_COUNT);
-    cpu->interrupt_handlers[intr] = hnd;
+    gb_cpu_set_addr(cpu, 0xFFFF, 0x00);
 }
 
 static void gb_cpu_log_instr(gb_cpu_t *cpu, const gb_cpu_instruction_t *instr, uint16_t pc)
 {
     if(!cpu->log)
+    {
         return;
+    }
 
     /* run the next instruction */
-    const char *msg = "executing instruction @ 0x%04X: 0x%04X 0x%02X 0x%02X: %20s; " /* pc, instruction & args */
+    const char *msg = "executing instruction #%lu @ 0x%04X: 0x%04X 0x%02X 0x%02X: %20s; " /* counter, pc, instruction & args */
                       "sp: 0x%04X; a: 0x%02X f: 0x%02X b: 0x%02X c: 0x%02X d: 0x%02X e: 0x%02X l: 0x%02X " /* SP & 8 bit registers */
                       "af: 0x%04X bc: 0x%04X de: 0x%04X hl: 0x%04X " /* 16 bit registers */
                       "z: %x n: %x h: %x c: %x\n"; /* flags */
     uint8_t args[2] = {0, 0};
-    switch (instr->width)
+    switch(instr->width)
     {
         case 1:
             break;
@@ -1761,7 +1753,8 @@ static void gb_cpu_log_instr(gb_cpu_t *cpu, const gb_cpu_instruction_t *instr, u
 
     /* @formatter:off */
     char *buffer = alloca(strlen(msg) * 3); /* nice safe buffer size */
-    snprintf(buffer, (strlen(msg) * 3) - 1, msg, pc, instr->op.code, args[0], args[1], instr->disasm,
+    snprintf(buffer, (strlen(msg) * 3) - 1, msg,
+             cpu->counter, pc, instr->op.code, args[0], args[1], instr->disasm,
             gb_cpu_get_sp(cpu),
             gb_cpu_get_reg_a(cpu),
             gb_cpu_get_reg_af(cpu) & 0x00FFu,
@@ -1783,24 +1776,70 @@ static void gb_cpu_log_instr(gb_cpu_t *cpu, const gb_cpu_instruction_t *instr, u
     cpu->log(cpu->log_ctx, buffer);
 }
 
+
+static bool gb_cpu_interrupt_enabled(gb_cpu_t *cpu, gb_cpu_interrupt_t interrupt)
+{
+    assert(interrupt >= GB_CPU_INTERRUPT_VBLANK);
+    assert(interrupt < GB_CPU_INTERRUPT_COUNT);
+    return gb_bit_isset(gb_cpu_get_addr(cpu, GB_CPU_INTERRUPT_ENALBE_ADDR), interrupt);
+}
+
+static void gb_cpu_handle_interrupt(gb_cpu_t *cpu, gb_cpu_interrupt_t interrupt)
+{
+    assert(interrupt >= GB_CPU_INTERRUPT_VBLANK);
+    assert(interrupt < GB_CPU_INTERRUPT_COUNT);
+
+    /* Interrupts are only serviced if the IME is enabled, and the particular interrupt is enabled */
+    if(!gb_cpu_get_reg_ime(cpu))
+    {
+        return;
+    }
+
+    if(!gb_cpu_interrupt_enabled(cpu, interrupt))
+    {
+        return;
+    }
+
+    /*
+     * Interrupt is enabled - it can actually be handled
+     * - disable the IME, so no new interrupts can fire during the handling of this one
+     * - CALL the appropriate interrupt vector address for this interrupt
+     */
+    gb_cpu_set_reg_ime(cpu, false);
+
+    gb_cpu_call(cpu, GB_CPU_INTERRUPT_VECTORS[interrupt]);
+}
+
 void gb_cpu_handle_interrupts(gb_cpu_t *cpu)
 {
-    for (uint8_t i = 0; i < 8; i++)
-    {
-        bool interrupt = (*cpu->memory->hw_io_registers << i) == 0;
-        if (interrupt)
-        {
+    uint8_t interrupts = gb_cpu_get_addr(cpu, GB_CPU_INTERRUPT_FLAG_ADDR);
 
+    for(gb_cpu_interrupt_t i = GB_CPU_INTERRUPT_VBLANK; i < GB_CPU_INTERRUPT_COUNT; i++)
+    {
+        /* interrupt's IF bit is set 1 if an interrupt is requested */
+        if(!gb_bit_isset(interrupts, i))
+        {
+            continue;
         }
+
+        gb_cpu_handle_interrupt(cpu, i);
+
+        /* Now that it's been handled, clear the IR  flag */
+        gb_cpu_set_addr(cpu, GB_CPU_INTERRUPT_FLAG_ADDR, gb_bit_clr(interrupts, i));
     }
 }
 
 void gb_cpu_step(gb_cpu_t *cpu)
 {
     /* assert(!gb_cpu_halted(cpu)); */
-    if (gb_cpu_aborted(cpu))
+    if(gb_cpu_aborted(cpu))
     {
         return;
+    }
+
+    if(gb_cpu_get_pc(cpu) == 0x00)
+    {
+        gb_cpu_reset(cpu);
     }
 
     /* capture the current PC for debugging */
@@ -1810,7 +1849,7 @@ void gb_cpu_step(gb_cpu_t *cpu)
     const gb_cpu_instruction_t *instr = gb_cpu_next_instr(cpu);
 
     /* things are still in development, make sure that the instruction has actually been implemented */
-    if (!instr->exec)
+    if(!instr->exec)
     {
         gb_cpu_abort_not_implemented(cpu, instr->op);
         return;
@@ -1819,38 +1858,22 @@ void gb_cpu_step(gb_cpu_t *cpu)
     gb_cpu_log_instr(cpu, instr, pc);
 
     instr->exec(cpu);
+    cpu->counter++;
+
+    gb_cpu_handle_interrupts(cpu);
+
+    // fprintf(stderr, "finished instruction 0x%04X %s\n", instr->op.code, instr->disasm);
 }
 
-
-void gb_cpu_run(gb_cpu_t *cpu)
-{
-    gb_cpu_reset(cpu);
-    do
-    {
-        gb_cpu_step(cpu);
-        gb_ppu_run(cpu->ppu);
-        gb_cpu_handle_interrupts(cpu);
-    } while (!gb_cpu_halted(cpu));
-}
-
-gb_cpu_t *gb_cpu_new(gb_memory_t *memory, gb_ppu_t *ppu)
+gb_cpu_t *gb_cpu_new(gb_bus_t *bus)
 {
     /* create new cpu */
     gb_cpu_t *cpu = calloc(1, sizeof *cpu);
-
-    /* install memory */
-    cpu->memory = memory;
+    cpu->bus = bus;
 
     /* copy in the default instruction set */
     memcpy((gb_cpu_instruction_t *) (cpu->instruction_set), instructions, sizeof(cpu->instruction_set));
     memcpy((gb_cpu_instruction_t *) (cpu->cb_instruction_set), cb_instructions, sizeof(cpu->cb_instruction_set));
-
-    /* install ppu */
-    cpu->ppu = ppu;
-
-    /* ensure everything's in the proper start state */
-    gb_cpu_reset(cpu);
-
 
     return cpu;
 }
